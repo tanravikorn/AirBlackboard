@@ -33,7 +33,8 @@ Thumbs.db
 *.swp
 *.swo
 
-# Local agent & planning markdown docs (keep README.md files tracked)
+# Local agent & planning markdown docs (keep README.md & GitHub templates tracked)
 *.md
 !README.md
 !**/README.md
+!.github/**/*.md
