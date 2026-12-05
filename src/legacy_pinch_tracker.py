@@ -11,7 +11,7 @@ import numpy as np
 from typing import Optional, Tuple
 from enum import Enum
 
-from .hand_detector import Hand3DPose
+from .legacy_hand_detector import Hand3DPose
 from .filters import OneEuroFilter
 
 

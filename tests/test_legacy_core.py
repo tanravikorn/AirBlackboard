@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 from src.filters import OneEuroFilter, LowPassFilter, ExponentialMovingAverage
-from src.hand_detector import Hand3DPose
-from src.pinch_tracker import PinchTracker, PinchState
-from src.canvas import AirCanvas, CanvasMode, PALETTE
-from src.ui import UIOverlay
+from src.legacy_hand_detector import Hand3DPose
+from src.legacy_pinch_tracker import PinchTracker, PinchState
+from src.legacy_canvas import AirCanvas, CanvasMode, PALETTE
+from src.legacy_ui import UIOverlay
 
 
 def test_one_euro_filter_steady_and_step():
