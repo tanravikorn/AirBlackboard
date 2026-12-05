@@ -8,9 +8,9 @@ import cv2
 import numpy as np
 from typing import List, Tuple, Optional, Dict, Any
 
-from .hand_detector import Hand3DPose, HAND_CONNECTIONS
-from .pinch_tracker import PinchState, PinchTracker
-from .canvas import AirCanvas, PALETTE, CanvasMode
+from .legacy_hand_detector import Hand3DPose, HAND_CONNECTIONS
+from .legacy_pinch_tracker import PinchState, PinchTracker
+from .legacy_canvas import AirCanvas, PALETTE, CanvasMode
 
 
 class Button:

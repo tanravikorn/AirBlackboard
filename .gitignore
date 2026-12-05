@@ -1,6 +1,39 @@
+# Python environments & caches
 .venv/
+venv/
+env/
 __pycache__/
 */__pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & local secrets
+.env
+.env.*
+
+# Runtime outputs, test frames & optional downloaded weights
+captures/
 *.png
+models/*.tmp
+models/face_landmarker.task
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local agent & planning markdown docs (keep README.md files tracked)
+*.md
+!README.md
+!**/README.md

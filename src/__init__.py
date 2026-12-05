@@ -1,5 +1,5 @@
 """
-AirBlackboard - 3D Hand Tracking & Air-Drawing Package
+AirBlackboard - 3D Hand Tracking & Air-Drawing Studio Package.
 """
 
-__version__ = "1.0.0"
+__version__ = "0.2.0-dev"

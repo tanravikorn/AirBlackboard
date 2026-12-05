@@ -14,10 +14,10 @@ import cv2
 # Set MPLCONFIGDIR early
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl")
 
-from src.hand_detector import HandDetector, generate_simulated_hand_pose
-from src.pinch_tracker import PinchTracker, PinchState
-from src.canvas import AirCanvas, CanvasMode
-from src.ui import UIOverlay
+from src.legacy_hand_detector import HandDetector, generate_simulated_hand_pose
+from src.legacy_pinch_tracker import PinchTracker, PinchState
+from src.legacy_canvas import AirCanvas, CanvasMode
+from src.legacy_ui import UIOverlay
 
 
 def parse_args():
