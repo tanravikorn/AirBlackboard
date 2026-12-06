@@ -1,0 +1,24 @@
+[project]
+name = "airblackboard"
+version = "0.2.0-dev"
+description = "Touchless 3D Hand-Tracking & Air-Drawing Studio powered by MediaPipe & OpenCV."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "opencv-python>=4.8.0",
+    "mediapipe>=0.10.0",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

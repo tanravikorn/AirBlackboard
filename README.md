@@ -21,10 +21,34 @@
 ## 💻 Local Setup
 
 ### Prerequisites
-- Python **3.10+** (tested on Python 3.11 for Windows & macOS)
+- [`uv`](https://docs.astral.sh/uv/) *(recommended — automatically provisions Python **3.11** and manages `.venv/` from `uv.lock`)*
+- Or Python **3.10–3.12** if using `venv` + `pip` / `conda` via `requirements.txt`
 - A webcam *(optional: `--demo` runs without a camera)*
 
-### 1. Clone & Create Virtual Environment
+### 1. Install `uv` & Sync Environment (Recommended)
+
+**Install `uv` (one-time per machine):**
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+**Clone & sync dependencies (auto-downloads Python 3.11 and creates `.venv/`):**
+
+```bash
+git clone https://github.com/tanravikorn/AirBlackboard.git
+cd AirBlackboard
+uv sync
+```
+
+<details>
+<summary>Alternative: Manual venv + pip or Conda (using <code>requirements.txt</code>)</summary>
 
 **Windows (PowerShell):**
 ```powershell
@@ -46,26 +70,30 @@ pip install -r requirements.txt
 
 *(Conda users can create an environment with `conda create -n airblackboard python=3.11 -y && conda activate airblackboard && pip install -r requirements.txt`.)*
 
+</details>
+
 ### 2. Verify / Download Model Weights
 ```bash
 # Verify required hand model
-python scripts/setup_models.py --check
+uv run python scripts/setup_models.py --check
 
 # Optional: also download face model for Expression Face Emoji
-python scripts/setup_models.py --with-face
+uv run python scripts/setup_models.py --with-face
 ```
 
 ### 3. Run Locally
 ```bash
 # Live webcam mode
-python run.py
+uv run python run.py
 
 # Simulated 3D demo (no webcam required)
-python run.py --demo
+uv run python run.py --demo
 
 # Run automated tests
-pytest tests/ -v
+uv run pytest tests/ -v
 ```
+
+*(If you installed via `venv` or `conda` instead of `uv`, omit `uv run` after activating your environment.)*
 
 > Contributors working on the codebase can see [`src/README.md`](src/README.md) for development guidelines.
 
@@ -75,19 +103,19 @@ pytest tests/ -v
 
 AirBlackboard runs as a **native Python desktop app** (rather than Docker) to preserve direct USB webcam access and 60 FPS display performance.
 
-### 1. Provision an Isolated Runtime
+### 1. Provision a Locked Runtime
 ```bash
-python -m venv .venv
-# Activate the venv for your OS, then install without cache:
-pip install --no-cache-dir -r requirements.txt
-pip freeze > requirements.lock.txt
+# Deterministic install from uv.lock without dev-only dependencies
+uv sync --locked --no-dev
 ```
+
+*(Fallback without `uv`: `python -m venv .venv`, activate it, and run `pip install --no-cache-dir -r requirements.txt`.)*
 
 ### 2. Pre-Provision Models (Offline-Ready)
 Download and verify all required model files ahead of deployment:
 ```bash
-python scripts/setup_models.py --with-face
-python scripts/setup_models.py --check --with-face
+uv run --no-dev python scripts/setup_models.py --with-face
+uv run --no-dev python scripts/setup_models.py --check --with-face
 ```
 
 ### 3. Platform Requirements
@@ -98,12 +126,12 @@ python scripts/setup_models.py --check --with-face
 ### 4. Launch & Pre-Flight Check
 ```bash
 # Pre-flight verification
-python scripts/setup_models.py --check
-pytest tests/ -v
-python run.py --demo --save-frames 5
+uv run --no-dev python scripts/setup_models.py --check
+uv run pytest tests/ -v
+uv run --no-dev python run.py --demo --save-frames 5
 
 # Production launch (locked resolution & camera index)
-python run.py --camera 0 --width 1280 --height 720 --fps 60
+uv run --no-dev python run.py --camera 0 --width 1280 --height 720 --fps 60
 ```
 
 ---

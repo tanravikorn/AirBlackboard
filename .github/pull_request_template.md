@@ -18,10 +18,10 @@ Closes #
 - 
 
 ## Verification
-- [ ] `pytest tests/ -v` passes 100% locally
+- [ ] `uv run pytest tests/ -v` (or `pytest tests/ -v`) passes 100% locally
 - [ ] Module-specific unit tests added/updated and passing
-- [ ] `python scripts/setup_models.py --check` passes (if models/setup touched)
-- [ ] Manual / sandbox / headless smoke test verified (`python run.py --demo --save-frames 5` or module mouse sandbox)
+- [ ] `uv run python scripts/setup_models.py --check` passes (if models/setup touched)
+- [ ] Manual / sandbox / headless smoke test verified (`uv run python run.py --demo --save-frames 5` or module mouse sandbox)
 - [ ] Zero imports from `src.legacy_*` in new v2 modules
 - [ ] Changes stay strictly within owned module boundaries (no unintended edits to `src/contracts.py` or other modules)
 
