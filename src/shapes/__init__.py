@@ -6,4 +6,12 @@ Tickets: [T12], [T13], [T14], [T15]
 Exports planned: StrokePreprocessor, ShapeRecognizer, SnapController.
 """
 
-__all__: list[str] = []
+from __future__ import annotations
+
+from .preprocessor import PreprocessedStroke, StrokePreprocessor, StrokeTopology
+
+__all__: list[str] = [
+    "PreprocessedStroke",
+    "StrokePreprocessor",
+    "StrokeTopology",
+]
