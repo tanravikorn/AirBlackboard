@@ -61,7 +61,7 @@ Each developer (and their AI agent) must edit **only** files inside their owned 
 
 | Role | Git Branch | Owned Directories & Tests | Tickets |
 | :--- | :--- | :--- | :--- |
-| **Shared (Day 1)** | `chore/setup-v0.2` → `main` | `src/contracts.py`, `src/README.md`, `requirements.txt`, `scripts/setup_models.py`, `tests/test_contracts.py` | `[T01]`–`[T02]` |
+| **Shared (Day 1 / Tooling)** | `chore/setup-v0.2`, `chore/setup-uv` → `main` | `pyproject.toml`, `.python-version`, `uv.lock`, `requirements.txt`, `src/contracts.py`, `src/README.md`, `scripts/setup_models.py`, `tests/test_contracts.py` | `[T01]`–`[T02]` |
 | **Dev 1 — Tracking** | `feat/tracking` | `src/tracking/`, `tests/test_tracking.py` | `[T03]`–`[T06]` |
 | **Dev 2 — Scene & Lasso** | `feat/scene` | `src/scene/`, `tests/test_scene.py` | `[T07]`–`[T11]` |
 | **Dev 3 — Auto-Shape** | `feat/shapes` | `src/shapes/`, `tests/test_shapes.py` | `[T12]`–`[T15]` |
@@ -158,43 +158,44 @@ mock_frame = HandTrackingFrame(
 
 When starting an AI coding session for your ticket, give the agent this exact starting context:
 
-> "Read `src/README.md` and `src/contracts.py` first. I am **Dev X** working on branch `feat/<branch>` for ticket **`[TXX]`**. Only edit files inside `src/<your_module>/` and `tests/test_<your_module>.py`. Do not modify `src/contracts.py`, `src/legacy_*.py`, or other developers' modules. Never import `src.legacy_*` in new v2 code. Write unit tests first and run `pytest tests/ -v` to verify."
+> "Read `src/README.md` and `src/contracts.py` first. I am **Dev X** working on branch `feat/<branch>` for ticket **`[TXX]`**. Only edit files inside `src/<your_module>/` and `tests/test_<your_module>.py`. Do not modify `src/contracts.py`, `src/legacy_*.py`, or other developers' modules. Never import `src.legacy_*` in new v2 code. Write unit tests first and run `uv run pytest tests/ -v` to verify."
 
 ---
 
 ## 8. Verification & Standalone Sandboxes
 
-Run tests before opening any Pull Request to `main`:
+Run `uv sync` once, then run tests before opening any Pull Request to `main` *(if using `venv`/`conda` instead of `uv`, omit `uv run` after activating your environment)*:
 
 ```bash
 # Full test suite (must be 100% green before merge)
-pytest tests/ -v
+uv run pytest tests/ -v
 
 # Module-specific tests
-pytest tests/test_contracts.py -v
-pytest tests/test_legacy_core.py -v       # v1 baseline (kept until [T19])
-pytest tests/test_tracking.py -v          # Dev 1
-pytest tests/test_scene.py -v             # Dev 2
-pytest tests/test_shapes.py -v            # Dev 3
-pytest tests/test_ui_capture_face.py -v   # Dev 4
+uv run pytest tests/test_contracts.py -v
+uv run pytest tests/test_legacy_core.py -v       # v1 baseline (kept until [T19])
+uv run pytest tests/test_tracking.py -v          # Dev 1
+uv run pytest tests/test_scene.py -v             # Dev 2
+uv run pytest tests/test_shapes.py -v            # Dev 3
+uv run pytest tests/test_ui_capture_face.py -v   # Dev 4
 
 # Standalone no-webcam mouse sandboxes (fast iteration)
-python -m src.scene.demo                  # Dev 2 (once [T09] is built)
-python -m src.shapes.demo                 # Dev 3 (once [T14] is built)
+uv run python -m src.scene.demo                  # Dev 2 (once [T09] is built)
+uv run python -m src.shapes.demo                 # Dev 3 (once [T14] is built)
 
 # End-to-end headless smoke test
-python run.py --demo --save-frames 5
+uv run python run.py --demo --save-frames 5
 ```
 
 ---
 
 ## 9. Git Branching & PR Checklist
 
-1. Branch off latest `main` (after `chore/setup-v0.2` is merged):
+1. Branch off latest `main` and sync your environment:
    ```bash
    git checkout main && git pull origin main
+   uv sync
    git checkout -b feat/<your-module>
    ```
 2. Reference your ticket ID in commits and PR titles, e.g. `feat(shapes): [T13] implement line/triangle/rect/circle recognizer`.
 3. Never commit temporary `.png` captures, `.env` files, or local agent `.md` notes (protected by `.gitignore`).
-4. Verify `pytest tests/ -v` passes before requesting PR review.
+4. Verify `uv run pytest tests/ -v` passes before requesting PR review.

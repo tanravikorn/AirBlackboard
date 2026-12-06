@@ -1,5 +1,6 @@
-# Core computer vision, hand/face tracking, and numerical dependencies
-# Tested on Python 3.11 (cv2 5.0, mediapipe 1.2, numpy 2.4, pillow 12.3, pytest 9.2)
+# Fallback dependency list for pip / conda workflows.
+# Primary dependency management uses pyproject.toml + uv.lock (`uv sync`).
+# Core computer vision, hand/face tracking, and numerical dependencies:
 opencv-python>=4.8.0
 mediapipe>=0.10.0
 numpy>=1.24.0
