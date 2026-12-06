@@ -1,14 +1,16 @@
 """
 test_tracking.py - Unit & Regression Tests for Dev 1 (`src/tracking/`).
 
-Covers Ticket [T03]:
+Covers Tickets [T03] & [T04]:
 - `Hand3DPose` compliance with `HandPoseProtocol`, defensive copying, NaN/Inf/collinear/overflow guards
 - Orthonormal 3D basis (`basis_x`, `basis_y`, `basis_z`) & gimbal-lock-safe Euler angles
 - Simulated pose generator (`generate_simulated_hand_pose`)
 - `RawHandDetector` zero smoothing, monotonic timestamps (explicit & perf_counter), input validation,
   None-safe Category handling, owned vs. injected `close()`, and `RawHandDetection -> Hand3DPose` flow
-- True runtime lazy-import decoupling (no MediaPipe/CV2/Matplotlib when importing kinematics)
-- Python 3.9 `typing.get_type_hints()` compatibility and zero `src.legacy_*` imports
+- `KalmanLandmarkEstimator` vectorized 21-landmark Predict/Correct, RMSE reduction, outlier gating,
+  short-term coasting (1-5 -> LOST on 6), PSD covariance symmetry, defensive copies, and < 0.5 ms latency
+- True runtime lazy-import decoupling (no MediaPipe/CV2/Matplotlib when importing kinematics/kalman)
+- Python 3.9+ `typing.get_type_hints()` compatibility and zero `src.legacy_*` imports
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any, List, Optional, get_type_hints
 
@@ -30,15 +33,20 @@ from src.contracts import (
     INDEX_MCP,
     INDEX_TIP,
     MIDDLE_MCP,
+    MIDDLE_TIP,
     PINKY_MCP,
     RING_DIP,
     RING_MCP,
     RING_PIP,
     THUMB_TIP,
+    TrackingStatus,
     WRIST,
 )
 from src.tracking import (
     Hand3DPose,
+    KalmanConfig,
+    KalmanEstimate,
+    KalmanLandmarkEstimator,
     RawHandDetection,
     RawHandDetector,
     generate_simulated_hand_pose,
@@ -498,6 +506,754 @@ def test_raw_detector_real_model_smoke() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Vectorized 21-Landmark Kalman Filter Tests (`src/tracking/kalman_estimator.py`)
+# ---------------------------------------------------------------------------
+
+def test_kalman_config_validation() -> None:
+    """KalmanConfig must reject non-finite, negative, bool/float-for-int, or contradictory params."""
+    cfg = KalmanConfig()
+    assert cfg.max_coast_frames == 5
+    assert cfg.max_consecutive_gated == 2
+
+    with pytest.raises(ValueError, match="finite"):
+        KalmanConfig(process_noise_2d=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        KalmanConfig(process_noise_2d=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="measurement_noise"):
+        KalmanConfig(measurement_noise_2d=0.0)
+    with pytest.raises(ValueError, match="measurement_noise"):
+        KalmanConfig(measurement_noise_3d=-1e-5)
+    with pytest.raises(ValueError, match="process_noise"):
+        KalmanConfig(process_noise_2d=-1.0)
+    with pytest.raises(ValueError, match="min_dt"):
+        KalmanConfig(min_dt=0.2, max_dt=0.1)
+    with pytest.raises(ValueError, match="coast_velocity_damping"):
+        KalmanConfig(coast_velocity_damping=1.5)
+    with pytest.raises(ValueError, match="max_coast_frames"):
+        KalmanConfig(max_coast_frames=-1)
+    with pytest.raises(ValueError, match="gate_min_jump_px"):
+        KalmanConfig(gate_min_jump_px=200.0, gate_euclidean_px=160.0)
+    with pytest.raises(ValueError, match="gate_min_jump_3d_m"):
+        KalmanConfig(gate_min_jump_3d_m=0.20, gate_euclidean_3d_m=0.12)
+    with pytest.raises(ValueError, match="max_consecutive_gated"):
+        KalmanConfig(max_consecutive_gated=0)
+
+    # Reject NaN / float / bool in integer fields (Bug #5 regression)
+    for bad_int in (float("nan"), 2.5, True, False):
+        with pytest.raises(ValueError, match="max_coast_frames"):
+            KalmanConfig(max_coast_frames=bad_int)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_consecutive_gated"):
+            KalmanConfig(max_consecutive_gated=bad_int)  # type: ignore[arg-type]
+
+    # Reject empty or out-of-range gate_landmark_indices
+    with pytest.raises(ValueError, match="gate_landmark_indices"):
+        KalmanConfig(gate_landmark_indices=())
+    with pytest.raises(ValueError, match="gate_landmark_indices"):
+        KalmanConfig(gate_landmark_indices=(0, 21))
+
+
+def test_kalman_batched_matches_21_independent_scalar_filters() -> None:
+    """Verify batched (21, 4) & (21, 6) math matches 21 independent per-landmark filters to 1e-10."""
+    cfg = KalmanConfig()
+    est = KalmanLandmarkEstimator(cfg)
+    rng = np.random.default_rng(2026)
+    dt = 1.0 / 60.0
+
+    # Distinct initial positions & distinct velocities for every single landmark 0..20
+    p0_2d = rng.uniform(100.0, 900.0, size=(21, 2))
+    v_2d = rng.uniform(-250.0, 250.0, size=(21, 2))
+    p0_3d = rng.uniform(-0.15, 0.15, size=(21, 3))
+    v_3d = rng.uniform(-0.2, 0.2, size=(21, 3))
+
+    # Build independent reference states & covariances
+    ref_x2 = [np.array([p0_2d[i, 0], p0_2d[i, 1], 0.0, 0.0]) for i in range(21)]
+    ref_P2 = [np.diag([cfg.init_pos_var_2d, cfg.init_pos_var_2d, cfg.init_vel_var_2d, cfg.init_vel_var_2d]) for _ in range(21)]
+    ref_x3 = [np.array([p0_3d[i, 0], p0_3d[i, 1], p0_3d[i, 2], 0.0, 0.0, 0.0]) for i in range(21)]
+    ref_P3 = [np.diag([cfg.init_pos_var_3d] * 3 + [cfg.init_vel_var_3d] * 3) for _ in range(21)]
+
+    H2 = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], dtype=np.float64)
+    H3 = np.hstack([np.eye(3), np.zeros((3, 3))])
+    R2 = np.eye(2) * cfg.measurement_noise_2d
+    R3 = np.eye(3) * cfg.measurement_noise_3d
+    F2 = np.array([[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float64)
+    F3 = np.block([[np.eye(3), dt * np.eye(3)], [np.zeros((3, 3)), np.eye(3)]])
+    q_pp2, q_pv2, q_vv2 = (dt**3 / 3) * cfg.process_noise_2d, (0.5 * dt**2) * cfg.process_noise_2d, dt * cfg.process_noise_2d
+    Q2 = np.array([[q_pp2, 0, q_pv2, 0], [0, q_pp2, 0, q_pv2], [q_pv2, 0, q_vv2, 0], [0, q_pv2, 0, q_vv2]])
+    q_pp3, q_pv3, q_vv3 = (dt**3 / 3) * cfg.process_noise_3d, (0.5 * dt**2) * cfg.process_noise_3d, dt * cfg.process_noise_3d
+    Q3 = np.block([[q_pp3 * np.eye(3), q_pv3 * np.eye(3)], [q_pv3 * np.eye(3), q_vv3 * np.eye(3)]])
+
+    est.update(p0_2d, p0_3d, dt)
+
+    for k in range(1, 20):
+        t = k * dt
+        z2 = p0_2d + v_2d * t + rng.normal(0.0, 2.0, size=(21, 2))
+        z3 = p0_3d + v_3d * t + rng.normal(0.0, 0.002, size=(21, 3))
+        out = est.update(z2, z3, dt)
+        assert out.status == TrackingStatus.MEASURED
+
+        for i in range(21):
+            xp2 = F2 @ ref_x2[i]
+            Pp2 = F2 @ ref_P2[i] @ F2.T + Q2
+            S2 = H2 @ Pp2 @ H2.T + R2
+            K2 = Pp2 @ H2.T @ np.linalg.inv(S2)
+            ref_x2[i] = xp2 + K2 @ (z2[i] - H2 @ xp2)
+            IKH2 = np.eye(4) - K2 @ H2
+            ref_P2[i] = IKH2 @ Pp2 @ IKH2.T + K2 @ R2 @ K2.T
+
+            xp3 = F3 @ ref_x3[i]
+            Pp3 = F3 @ ref_P3[i] @ F3.T + Q3
+            S3 = H3 @ Pp3 @ H3.T + R3
+            K3 = Pp3 @ H3.T @ np.linalg.inv(S3)
+            ref_x3[i] = xp3 + K3 @ (z3[i] - H3 @ xp3)
+            IKH3 = np.eye(6) - K3 @ H3
+            ref_P3[i] = IKH3 @ Pp3 @ IKH3.T + K3 @ R3 @ K3.T
+
+    assert np.allclose(est.state_2d, np.stack(ref_x2), atol=1e-10)
+    assert np.allclose(est.covariance_2d, np.stack(ref_P2), atol=1e-10)
+    assert np.allclose(est.state_3d, np.stack(ref_x3), atol=1e-10)
+    assert np.allclose(est.covariance_3d, np.stack(ref_P3), atol=1e-10)
+
+
+def test_kalman_constant_velocity_rmse_reduction_2d_and_3d() -> None:
+    """Kalman filter must lower 2D & 3D RMSE vs raw noisy measurements and learn true velocity."""
+    est = KalmanLandmarkEstimator()
+    rng = np.random.default_rng(123)
+    dt = 1.0 / 60.0
+    vx_true, vy_true = 300.0, -180.0
+    vx3_true, vy3_true, vz3_true = 0.24, -0.12, 0.06
+
+    raw_err_2d, kal_err_2d = [], []
+    raw_err_3d, kal_err_3d = [], []
+    learned_vels_2d = []
+
+    for k in range(120):
+        t = k * dt
+        true_2d = np.tile([200.0 + vx_true * t, 400.0 + vy_true * t], (21, 1))
+        true_3d = np.tile([0.0 + vx3_true * t, 0.1 + vy3_true * t, -0.05 + vz3_true * t], (21, 1))
+
+        noisy_2d = true_2d + rng.normal(0.0, 4.0, size=(21, 2))
+        noisy_3d = true_3d + rng.normal(0.0, 0.004, size=(21, 3))
+
+        out = est.update(noisy_2d, noisy_3d, dt)
+        assert isinstance(out, KalmanEstimate)
+        assert out.status == TrackingStatus.MEASURED
+        assert out.landmarks_pixel is not None
+        assert out.world_landmarks_3d is not None
+
+        if k >= 20:
+            raw_err_2d.append(np.linalg.norm(noisy_2d[INDEX_TIP] - true_2d[INDEX_TIP]))
+            kal_err_2d.append(np.linalg.norm(out.landmarks_pixel[INDEX_TIP] - true_2d[INDEX_TIP]))
+            raw_err_3d.append(np.linalg.norm(noisy_3d[INDEX_TIP] - true_3d[INDEX_TIP]))
+            kal_err_3d.append(np.linalg.norm(out.world_landmarks_3d[INDEX_TIP] - true_3d[INDEX_TIP]))
+            learned_vels_2d.append(est.state_2d[INDEX_TIP, 2:])
+
+    rmse_raw_2d = float(np.sqrt(np.mean(np.square(raw_err_2d))))
+    rmse_kal_2d = float(np.sqrt(np.mean(np.square(kal_err_2d))))
+    rmse_raw_3d = float(np.sqrt(np.mean(np.square(raw_err_3d))))
+    rmse_kal_3d = float(np.sqrt(np.mean(np.square(kal_err_3d))))
+
+    assert rmse_kal_2d < rmse_raw_2d * 0.75
+    assert rmse_kal_3d < rmse_raw_3d * 0.75
+
+    # Mean learned 2D velocity on noisy trajectory must be unbiased
+    mean_vel_2d = np.mean(learned_vels_2d, axis=0)
+    assert np.isclose(mean_vel_2d[0], vx_true, atol=15.0)
+    assert np.isclose(mean_vel_2d[1], vy_true, atol=15.0)
+
+    # Zero-noise constant velocity must converge almost identically to true velocity
+    est_clean = KalmanLandmarkEstimator()
+    for k in range(60):
+        t = k * dt
+        z2 = np.tile([200.0 + vx_true * t, 400.0 + vy_true * t], (21, 1))
+        z3 = np.tile([vx3_true * t, 0.1 + vy3_true * t, -0.05 + vz3_true * t], (21, 1))
+        est_clean.update(z2, z3, dt)
+    assert np.allclose(est_clean.state_2d[INDEX_TIP, 2:], [vx_true, vy_true], atol=1.0)
+
+
+def test_kalman_explicit_predict_and_correct_stages_and_dt_clamping() -> None:
+    """Explicit predict() -> correct() exposes distinct prior/posterior cursors and clamps dt."""
+    est = KalmanLandmarkEstimator()
+    dt = 1.0 / 60.0
+
+    # Seed & establish steady velocity along +X (600 px/s -> 10 px/frame)
+    for k in range(30):
+        z2 = np.tile([100.0 + 10.0 * k, 200.0], (21, 1))
+        z3 = np.tile([0.005 * k, 0.05, 0.0], (21, 1))
+        est.update(z2, z3, dt)
+
+    pos_before = est.state_2d[INDEX_TIP, :2].copy()
+    vel_before = est.state_2d[INDEX_TIP, 2:].copy()
+
+    # Chained explicit predict() calls advance state linearly by dt each call
+    pred1_2d, _ = est.predict(dt)
+    assert pred1_2d.shape == (21, 4)
+    assert np.allclose(pred1_2d[INDEX_TIP, :2], pos_before + vel_before * dt, atol=1e-9)
+
+    pred2_2d, _ = est.predict(dt)
+    assert np.allclose(pred2_2d[INDEX_TIP, :2], pos_before + 2.0 * vel_before * dt, atol=1e-9)
+    assert est.predicted_cursor_xy is not None
+
+    # Correct with slightly offset measurement -> posterior lies between prior and measurement
+    z_next_2d = pred2_2d[:, :2] + np.array([12.0, -8.0])
+    z_next_3d = est.state_3d[:, :3] + np.array([0.005, 0.0, 0.0])
+    out = est.correct(z_next_2d, z_next_3d)
+    assert out.status == TrackingStatus.MEASURED
+    assert out.predicted_cursor_xy is not None
+    assert out.corrected_cursor_xy is not None
+    assert out.measured_cursor_xy is not None
+    assert out.predicted_cursor_xy[0] < out.corrected_cursor_xy[0] < out.measured_cursor_xy[0]
+
+    # Huge dt (5.0 s) is safely clamped to config.max_dt (0.1 s)
+    pos_now = est.state_2d[INDEX_TIP, :2].copy()
+    vel_now = est.state_2d[INDEX_TIP, 2:].copy()
+    clamped_pred, _ = est.predict(5.0)
+    assert np.allclose(clamped_pred[INDEX_TIP, :2], pos_now + vel_now * est.config.max_dt, atol=1e-9)
+
+
+def test_kalman_single_frame_spike_triggers_gated_without_cursor_jump() -> None:
+    """Single-frame 2D Euclidean, 2D Mahalanobis, and 3D spikes trigger GATED without jumping."""
+    est = KalmanLandmarkEstimator()
+    dt = 1.0 / 60.0
+    base_2d = np.tile([400.0, 300.0], (21, 1))
+    base_3d = np.tile([0.05, 0.08, -0.02], (21, 1))
+
+    # Converge covariance on stationary hand
+    for _ in range(30):
+        out = est.update(base_2d, base_3d, dt)
+        assert out.status == TrackingStatus.MEASURED
+
+    steady_cursor = out.corrected_cursor_xy
+    assert steady_cursor is not None
+
+    # 1. Massive 2D Euclidean spike on INDEX_TIP
+    spike_euclid = base_2d.copy()
+    spike_euclid[INDEX_TIP] += [280.0, -220.0]
+    res_euclid = est.update(spike_euclid, base_3d, dt)
+    assert res_euclid.status == TrackingStatus.GATED
+    assert res_euclid.corrected_cursor_xy == res_euclid.predicted_cursor_xy
+    assert np.hypot(
+        res_euclid.corrected_cursor_xy[0] - steady_cursor[0],
+        res_euclid.corrected_cursor_xy[1] - steady_cursor[1],
+    ) < 1.0
+
+    # Recovery on next normal frame
+    rec1 = est.update(base_2d, base_3d, dt)
+    assert rec1.status == TrackingStatus.MEASURED
+
+    # 2. Medium 2D spike (80 px < 160 px Euclidean, > 70 px floor & Mahalanobis > 10)
+    spike_mahal = base_2d.copy()
+    spike_mahal[THUMB_TIP] += [80.0, 0.0]
+    res_mahal = est.update(spike_mahal, base_3d, dt)
+    assert res_mahal.status == TrackingStatus.GATED
+    assert res_mahal.mahalanobis_2d > est.config.gate_mahalanobis
+    assert est.update(base_2d, base_3d, dt).status == TrackingStatus.MEASURED
+
+    # 3. MIDDLE_TIP (Instant Eraser finger) spike must also trigger GATED
+    spike_mid = base_2d.copy()
+    spike_mid[MIDDLE_TIP] += [200.0, 0.0]
+    res_mid = est.update(spike_mid, base_3d, dt)
+    assert res_mid.status == TrackingStatus.GATED
+    assert est.update(base_2d, base_3d, dt).status == TrackingStatus.MEASURED
+
+    # 4. Medium 3D Mahalanobis spike (0.07 m < 0.12 m Euclidean, > 0.045 m floor & Mahalanobis > 10)
+    spike_3d_mahal = base_3d.copy()
+    spike_3d_mahal[INDEX_TIP] += [0.0, 0.0, 0.07]
+    res_3d_mahal = est.update(base_2d, spike_3d_mahal, dt)
+    assert res_3d_mahal.status == TrackingStatus.GATED
+    assert res_3d_mahal.mahalanobis_3d > est.config.gate_mahalanobis_3d
+    assert est.update(base_2d, base_3d, dt).status == TrackingStatus.MEASURED
+
+    # 5. Hard 3D Euclidean spike (+0.25 m on INDEX_TIP while 2D is unchanged)
+    spike_3d = base_3d.copy()
+    spike_3d[INDEX_TIP] += [0.0, 0.0, 0.25]
+    res_3d = est.update(base_2d, spike_3d, dt)
+    assert res_3d.status == TrackingStatus.GATED
+    assert res_3d.innovation_3d_m > est.config.gate_euclidean_3d_m
+
+
+def test_kalman_fast_entry_and_sharp_180_corner_no_sawtooth_lockup() -> None:
+    """Bug #1 regression: fast 1500 px/s entry (30 FPS) & 180-deg corners (30/60 FPS) never lock up."""
+    # 1. Fast hand entry at 30 FPS (1500 px/s = 50 px/frame)
+    est_fast = KalmanLandmarkEstimator()
+    dt30 = 1.0 / 30.0
+    statuses_fast = []
+    for k in range(25):
+        z2 = np.tile([100.0 + 1500.0 * k * dt30, 300.0], (21, 1))
+        z3 = np.tile([0.0 + 0.5 * k * dt30, 0.05, 0.0], (21, 1))
+        statuses_fast.append(est_fast.update(z2, z3, dt30).status)
+    assert all(s == TrackingStatus.MEASURED for s in statuses_fast)
+    assert np.isclose(est_fast.state_2d[INDEX_TIP, 2], 1500.0, atol=15.0)
+
+    # 2. Sharp 180-deg zigzag reversal at 1000 px/s on both 60 FPS and 30 FPS
+    for fps in (60.0, 30.0):
+        est_corner = KalmanLandmarkEstimator()
+        dt = 1.0 / fps
+        n_leg = 25
+        xs = [100.0 + 1000.0 * k * dt for k in range(n_leg)]
+        peak_x = xs[-1]
+        xs += [peak_x - 1000.0 * (k + 1) * dt for k in range(n_leg)]
+        z3 = np.tile([0.05, 0.05, 0.0], (21, 1))
+
+        statuses = []
+        after_corner_xs = []
+        for idx, x in enumerate(xs):
+            out = est_corner.update(np.tile([x, 300.0], (21, 1)), z3, dt)
+            statuses.append(out.status)
+            if idx >= n_leg and out.landmarks_pixel is not None:
+                after_corner_xs.append(float(out.landmarks_pixel[INDEX_TIP, 0]))
+
+        assert all(s == TrackingStatus.MEASURED for s in statuses), f"False GATED at {fps} FPS"
+        assert max(after_corner_xs) - peak_x < 10.0
+
+
+def test_kalman_no_gated_coasting_mutual_reset_livelock() -> None:
+    """Bug #2 regression: alternating [spike, None, ...] and [None x 5, spike] must transition to LOST."""
+    dt = 1.0 / 60.0
+    base_2d = np.tile([400.0, 300.0], (21, 1))
+    base_3d = np.tile([0.05, 0.05, 0.0], (21, 1))
+    spike_2d = base_2d.copy()
+    spike_2d[INDEX_TIP] += [300.0, -250.0]
+
+    # Case A: alternating [spike, None, spike, None, spike, None] must reach LOST on frame 6
+    est_alt = KalmanLandmarkEstimator()
+    for _ in range(15):
+        est_alt.update(base_2d, base_3d, dt)
+
+    seq_statuses = []
+    for k in range(6):
+        if k % 2 == 0:
+            seq_statuses.append(est_alt.update(spike_2d, base_3d, dt).status)
+        else:
+            seq_statuses.append(est_alt.update(None, None, dt).status)
+    assert seq_statuses == [
+        TrackingStatus.GATED,
+        TrackingStatus.COASTING,
+        TrackingStatus.GATED,
+        TrackingStatus.COASTING,
+        TrackingStatus.GATED,
+        TrackingStatus.LOST,
+    ]
+    assert not est_alt.is_initialized
+
+    # Case B: alternating [None, spike, None, spike, None, spike] must also reach LOST on frame 6
+    est_alt2 = KalmanLandmarkEstimator()
+    for _ in range(15):
+        est_alt2.update(base_2d, base_3d, dt)
+
+    seq_statuses_2 = []
+    for k in range(6):
+        if k % 2 == 0:
+            seq_statuses_2.append(est_alt2.update(None, None, dt).status)
+        else:
+            seq_statuses_2.append(est_alt2.update(spike_2d, base_3d, dt).status)
+    assert seq_statuses_2 == [
+        TrackingStatus.COASTING,
+        TrackingStatus.GATED,
+        TrackingStatus.COASTING,
+        TrackingStatus.GATED,
+        TrackingStatus.COASTING,
+        TrackingStatus.LOST,
+    ]
+    assert not est_alt2.is_initialized
+
+    # Case C: 5 missing frames + 1 ghost spike must NOT reset coasting budget
+    est_ghost = KalmanLandmarkEstimator()
+    for _ in range(15):
+        est_ghost.update(base_2d, base_3d, dt)
+    for _ in range(5):
+        assert est_ghost.update(None, None, dt).status == TrackingStatus.COASTING
+    assert est_ghost.update(spike_2d, base_3d, dt).status == TrackingStatus.LOST
+    assert not est_ghost.is_initialized
+
+
+def test_kalman_non_tip_overflow_never_poisons_state_with_nan() -> None:
+    """Bug #4 regression: extreme finite coordinates on non-tip or tip landmarks never inject NaN/inf."""
+    dt = 1.0 / 60.0
+    est = KalmanLandmarkEstimator()
+    z2_init = np.tile([400.0, 300.0], (21, 1))
+    z3_init = np.tile([0.05, 0.05, 0.0], (21, 1))
+    z2_init[WRIST] = [1e308, 0.0]
+    est.update(z2_init, z3_init, dt)
+
+    # Opposite extreme on WRIST causes y_2d[WRIST] = -1e308 - 1e308 -> -inf
+    z2_flip = z2_init.copy()
+    z2_flip[WRIST] = [-1e308, 0.0]
+    out_wrist = est.update(z2_flip, z3_init, dt)
+    assert out_wrist.status == TrackingStatus.GATED
+    assert np.isfinite(est.state_2d).all()
+    assert np.isfinite(est.state_3d).all()
+    assert math.isfinite(out_wrist.innovation_px)
+    assert math.isfinite(out_wrist.mahalanobis_2d)
+
+    # 1e200 spike on tip landmark produces finite telemetry without RuntimeWarning
+    est_tip = KalmanLandmarkEstimator()
+    est_tip.update(np.tile([400.0, 300.0], (21, 1)), z3_init, dt)
+    z2_huge = np.tile([400.0, 300.0], (21, 1))
+    z2_huge[INDEX_TIP] = [1e200, 1e200]
+    out_huge = est_tip.update(z2_huge, z3_init, dt)
+    assert out_huge.status == TrackingStatus.GATED
+    assert np.isfinite(est_tip.state_2d).all()
+    assert math.isfinite(out_huge.innovation_px)
+    assert math.isfinite(out_huge.mahalanobis_2d)
+
+
+def test_kalman_extreme_float_overflow_guards() -> None:
+    """Extreme 1e308 regressions: _safe_norm_3d(inf), x_pred/P_pred overflow, no eternal GATED."""
+    from src.tracking.kalman_estimator import _safe_norm_3d
+
+    # 1. _safe_norm_3d returns +inf (not NaN) for inf inputs with zero RuntimeWarning
+    norms = _safe_norm_3d(
+        np.array(
+            [
+                [np.inf, 0.0, 0.0],
+                [1e200, 1e200, 1e200],
+                [0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+    )
+    assert np.isinf(norms[0]) and norms[0] > 0.0
+    assert np.isclose(norms[1], math.sqrt(3.0) * 1e200)
+    assert norms[2] == 0.0
+
+    z3_ok = np.tile([0.05, 0.05, 0.0], (21, 1))
+    z2_norm = np.tile([400.0, 300.0], (21, 1))
+
+    # 2a. x_pred overflow in _predict_internal resets to LOST instead of committing inf
+    est_xpred = KalmanLandmarkEstimator()
+    z2_a = z2_norm.copy()
+    z2_a[WRIST] = [1.75e308, 0.0]
+    z2_b = z2_norm.copy()
+    z2_b[WRIST] = [1.78e308, 0.0]
+    assert est_xpred.update(z2_a, z3_ok, 0.1).status == TrackingStatus.MEASURED
+    assert est_xpred.update(z2_b, z3_ok, 0.1).status == TrackingStatus.MEASURED
+    out_ov = est_xpred.update(z2_b, z3_ok, 0.1)
+    assert out_ov.status == TrackingStatus.LOST
+    assert not est_xpred.is_initialized
+    assert np.isfinite(est_xpred.state_2d).all()
+    assert np.isfinite(est_xpred.covariance_2d).all()
+
+    # 2b. P_pred overflow from extreme init_pos_var_2d resets cleanly on update & coast
+    est_ppred = KalmanLandmarkEstimator(KalmanConfig(init_pos_var_2d=1e308))
+    assert est_ppred.update(z2_norm, z3_ok, 1.0 / 60.0).status == TrackingStatus.MEASURED
+    assert est_ppred.update(z2_norm, z3_ok, 1.0 / 60.0).status == TrackingStatus.LOST
+    assert not est_ppred.is_initialized
+    assert np.isfinite(est_ppred.covariance_2d).all()
+
+    est_ppred_coast = KalmanLandmarkEstimator(KalmanConfig(init_pos_var_2d=1e308))
+    assert est_ppred_coast.update(z2_norm, z3_ok, 1.0 / 60.0).status == TrackingStatus.MEASURED
+    assert est_ppred_coast.update(None, None, 1.0 / 60.0).status == TrackingStatus.LOST
+    assert not est_ppred_coast.is_initialized
+    assert np.isfinite(est_ppred_coast.covariance_2d).all()
+
+    # 3a. Final numerical guard recovers cleanly (re-acquires) when normal frames follow 1e308 state
+    dt = 1.0 / 60.0
+    est_recover = KalmanLandmarkEstimator()
+    z2_huge_wrist = z2_norm.copy()
+    z2_huge_wrist[WRIST] = [1e308, 0.0]
+    assert est_recover.update(z2_huge_wrist, z3_ok, dt).status == TrackingStatus.MEASURED
+    statuses_recover = [est_recover.update(z2_norm, z3_ok, dt).status for _ in range(4)]
+    assert statuses_recover == [
+        TrackingStatus.GATED,
+        TrackingStatus.GATED,
+        TrackingStatus.MEASURED,
+        TrackingStatus.MEASURED,
+    ]
+    assert np.allclose(est_recover.state_2d[WRIST, :2], [400.0, 300.0])
+
+    # 3b. Repeated residual overflow with _coast_frames == 0 transitions to LOST on frame 6
+    est_rep_ov = KalmanLandmarkEstimator()
+    z2_neg_wrist = z2_norm.copy()
+    z2_neg_wrist[WRIST] = [-1e308, 0.0]
+    assert est_rep_ov.update(z2_huge_wrist, z3_ok, dt).status == TrackingStatus.MEASURED
+    statuses_ov = [est_rep_ov.update(z2_neg_wrist, z3_ok, dt).status for _ in range(6)]
+    assert statuses_ov == [
+        TrackingStatus.GATED,
+        TrackingStatus.GATED,
+        TrackingStatus.GATED,
+        TrackingStatus.GATED,
+        TrackingStatus.GATED,
+        TrackingStatus.LOST,
+    ]
+    assert not est_rep_ov.is_initialized
+    assert np.isfinite(est_rep_ov.state_2d).all()
+
+
+def test_kalman_adversarial_edge_cases() -> None:
+    """Adversarial checks: max_coast=0, Q=0, dt<=0, stale predict, direct correct, invalid damping."""
+    dt = 1.0 / 60.0
+    z2 = np.tile([300.0, 250.0], (21, 1))
+    z3 = np.tile([0.05, 0.05, 0.0], (21, 1))
+
+    # 1. max_coast_frames=0 transitions immediately to LOST on None, while still gating spikes
+    est_zero_coast = KalmanLandmarkEstimator(KalmanConfig(max_coast_frames=0))
+    assert est_zero_coast.update(z2, z3, dt).status == TrackingStatus.MEASURED
+    spike = z2.copy()
+    spike[INDEX_TIP] += [250.0, 0.0]
+    assert est_zero_coast.update(spike, z3, dt).status == TrackingStatus.GATED
+    assert est_zero_coast.update(None, None, dt).status == TrackingStatus.LOST
+    assert not est_zero_coast.is_initialized
+
+    # 2. Direct correct() on uninitialized estimator initializes cleanly
+    est_direct = KalmanLandmarkEstimator()
+    first_out = est_direct.correct(z2, z3)
+    assert first_out.status == TrackingStatus.MEASURED
+    assert est_direct.is_initialized
+    assert first_out.corrected_cursor_xy == (300.0, 250.0)
+
+    # 3. predict() rejects out-of-range / NaN / bool velocity_damping
+    for bad_damping in (0.0, -0.1, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="velocity_damping"):
+            est_direct.predict(dt, velocity_damping=bad_damping)  # type: ignore[arg-type]
+
+    # 4. Zero process noise (Q=0) remains numerically stable and PSD
+    est_zero_q = KalmanLandmarkEstimator(KalmanConfig(process_noise_2d=0.0, process_noise_3d=0.0))
+    for _ in range(50):
+        assert est_zero_q.update(z2, z3, dt).status == TrackingStatus.MEASURED
+    assert float(np.min(np.linalg.eigvalsh(est_zero_q.covariance_2d))) > 0.0
+    assert float(np.min(np.linalg.eigvalsh(est_zero_q.covariance_3d))) > 0.0
+
+    # 5. Zero/negative dt safely clamped to min_dt
+    est_dt = KalmanLandmarkEstimator()
+    for k in range(15):
+        est_dt.update(np.tile([100.0 + 10.0 * k, 200.0], (21, 1)), z3, dt)
+    p0 = est_dt.state_2d[INDEX_TIP, :2].copy()
+    v0 = est_dt.state_2d[INDEX_TIP, 2:].copy()
+    pred_zero_dt, _ = est_dt.predict(-0.5)
+    assert np.allclose(pred_zero_dt[INDEX_TIP, :2], p0 + v0 * est_dt.config.min_dt, atol=1e-9)
+
+    # 6. Stale explicit predict() before update(None, None, dt) must NOT double-predict
+    est_mix = KalmanLandmarkEstimator()
+    for k in range(20):
+        est_mix.update(np.tile([100.0 + 10.0 * k, 200.0], (21, 1)), z3, dt)
+    pos_committed = est_mix.state_2d[INDEX_TIP, :2].copy()
+    vel_committed = est_mix.state_2d[INDEX_TIP, 2:].copy()
+    est_mix.predict(dt)  # stale explicit predict
+    coast_out = est_mix.update(None, None, dt)
+    assert coast_out.status == TrackingStatus.COASTING
+    assert coast_out.landmarks_pixel is not None
+    assert np.allclose(coast_out.landmarks_pixel[INDEX_TIP], pos_committed + vel_committed * dt, atol=1e-9)
+
+
+def test_kalman_consecutive_gated_reacquires_persistent_relocation() -> None:
+    """Bug #3 regression: max_consecutive_gated=k gates exactly k frames, then frame k+1 re-acquires."""
+    dt = 1.0 / 60.0
+    old_2d = np.tile([200.0, 200.0], (21, 1))
+    old_3d = np.tile([0.0, 0.05, 0.0], (21, 1))
+    new_2d = np.tile([900.0, 500.0], (21, 1))
+    new_3d = np.tile([0.10, 0.05, 0.0], (21, 1))
+
+    # Case A: max_consecutive_gated=1 must gate frame 1 without jumping, re-acquire on frame 2
+    est1 = KalmanLandmarkEstimator(config=KalmanConfig(max_consecutive_gated=1))
+    for _ in range(15):
+        est1.update(old_2d, old_3d, dt)
+    g1 = est1.update(new_2d, new_3d, dt)
+    assert g1.status == TrackingStatus.GATED
+    assert g1.corrected_cursor_xy is not None and g1.corrected_cursor_xy[0] < 210.0
+    r1 = est1.update(new_2d, new_3d, dt)
+    assert r1.status == TrackingStatus.MEASURED
+    assert r1.corrected_cursor_xy == (900.0, 500.0)
+
+    # Case B: default max_consecutive_gated=2 gates frames 1 & 2, re-acquires on frame 3
+    est2 = KalmanLandmarkEstimator()
+    for _ in range(15):
+        est2.update(old_2d, old_3d, dt)
+    assert est2.update(new_2d, new_3d, dt).status == TrackingStatus.GATED
+    assert est2.update(new_2d, new_3d, dt).status == TrackingStatus.GATED
+    reacq = est2.update(new_2d, new_3d, dt)
+    assert reacq.status == TrackingStatus.MEASURED
+    assert reacq.corrected_cursor_xy == (900.0, 500.0)
+
+
+def test_kalman_coasting_five_frames_and_lost_on_sixth() -> None:
+    """Frames 1-5 without detections report COASTING with damped velocity; frame 6 resets to LOST."""
+    est = KalmanLandmarkEstimator()
+    dt = 1.0 / 60.0
+
+    # Before first detection -> LOST immediately
+    init_lost = est.update(None, None, dt)
+    assert init_lost.status == TrackingStatus.LOST
+    assert init_lost.landmarks_pixel is None
+    assert not est.is_initialized
+
+    # Establish motion along +X
+    for k in range(25):
+        z2 = np.tile([150.0 + 12.0 * k, 300.0], (21, 1))
+        z3 = np.tile([0.004 * k, 0.05, 0.0], (21, 1))
+        est.update(z2, z3, dt)
+
+    prev_vx = abs(float(est.state_2d[INDEX_TIP, 2]))
+    prev_x = float(est.state_2d[INDEX_TIP, 0])
+    prev_pvv = float(est.covariance_2d[INDEX_TIP, 2, 2])
+    assert prev_vx > 100.0
+
+    # Missing frames 1..5 -> COASTING with damped velocity & strictly growing covariance (Bug #7)
+    for expected_coast in range(1, 6):
+        c = est.update(None, None, dt)
+        assert c.status == TrackingStatus.COASTING
+        assert c.coast_frames == expected_coast
+        assert c.measured_cursor_xy is None
+        assert c.predicted_cursor_xy is not None
+        assert c.corrected_cursor_xy == c.predicted_cursor_xy
+        curr_x = float(est.state_2d[INDEX_TIP, 0])
+        curr_vx = abs(float(est.state_2d[INDEX_TIP, 2]))
+        curr_pvv = float(est.covariance_2d[INDEX_TIP, 2, 2])
+        assert curr_x > prev_x
+        assert curr_vx < prev_vx
+        assert curr_pvv > prev_pvv
+        prev_x, prev_vx, prev_pvv = curr_x, curr_vx, curr_pvv
+
+    # Missing frame 6 -> cleanly reset and report LOST
+    lost = est.update(None, None, dt)
+    assert lost.status == TrackingStatus.LOST
+    assert lost.landmarks_pixel is None
+    assert lost.world_landmarks_3d is None
+    assert lost.predicted_cursor_xy is None
+    assert lost.corrected_cursor_xy is None
+    assert lost.coast_frames == 0
+    assert not est.is_initialized
+
+    # Short occlusion recovery (3 missing frames -> resumes MEASURED on frame 4)
+    z2 = np.tile([400.0, 300.0], (21, 1))
+    z3 = np.tile([0.05, 0.05, 0.0], (21, 1))
+    est.update(z2, z3, dt)
+    for _ in range(3):
+        assert est.update(None, None, dt).status == TrackingStatus.COASTING
+    resumed = est.update(z2, z3, dt)
+    assert resumed.status == TrackingStatus.MEASURED
+    assert resumed.coast_frames == 0
+
+
+def test_kalman_covariance_symmetry_positive_definite_and_defensive_copies() -> None:
+    """Covariance tensors stay symmetric positive-definite and isolated from caller mutation."""
+    est = KalmanLandmarkEstimator()
+    rng = np.random.default_rng(7)
+    dt = 1.0 / 60.0
+
+    for k in range(150):
+        if k in (40, 41, 42):
+            est.update(None, None, dt)  # COASTING
+            continue
+        z2 = np.tile([320.0 + 2.0 * k, 240.0 + 1.5 * k], (21, 1)) + rng.normal(0.0, 3.0, (21, 2))
+        z3 = np.tile([0.001 * k, 0.05, 0.0], (21, 1)) + rng.normal(0.0, 0.003, (21, 3))
+        if k == 80:
+            z2[INDEX_TIP] += [300.0, 300.0]  # GATED
+        out = est.update(z2, z3, dt)
+
+        # Mutate returned and input arrays in-place to prove defensive copies
+        z2[:] = -999.0
+        z3[:] = -999.0
+        if out.landmarks_pixel is not None:
+            out.landmarks_pixel[:] = -999.0
+
+    P2 = est.covariance_2d
+    P3 = est.covariance_3d
+    assert P2.shape == (21, 4, 4)
+    assert P3.shape == (21, 6, 6)
+    assert np.allclose(P2, P2.swapaxes(-1, -2), atol=1e-10)
+    assert np.allclose(P3, P3.swapaxes(-1, -2), atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(P2))) > 0.0
+    assert float(np.min(np.linalg.eigvalsh(P3))) > 0.0
+    assert np.all(est.state_2d[:, :2] > 0.0)
+
+
+def test_kalman_input_validation_and_error_atomicity() -> None:
+    """Invalid inputs fail fast without mutating existing filter state."""
+    est = KalmanLandmarkEstimator()
+    z2 = np.full((21, 2), 300.0, dtype=np.float64)
+    z3 = np.full((21, 3), 0.05, dtype=np.float64)
+
+    with pytest.raises(RuntimeError, match="initialized"):
+        est.predict(1.0 / 60.0)
+
+    est.update(z2, z3, 1.0 / 60.0)
+    saved_state = est.state_2d
+
+    # Mismatched None
+    with pytest.raises(ValueError, match="both"):
+        est.update(z2, None, 1.0 / 60.0)
+
+    # Non-finite dt
+    with pytest.raises(ValueError, match="dt"):
+        est.update(z2, z3, float("nan"))
+
+    # NaN in measurement must not advance state via predict()
+    bad_z2 = z2.copy()
+    bad_z2[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        est.update(bad_z2, z3, 1.0 / 60.0)
+    assert np.allclose(est.state_2d, saved_state, atol=0.0)
+
+    # Invalid shape
+    with pytest.raises(ValueError, match="shape"):
+        est.update(np.zeros((20, 2)), z3, 1.0 / 60.0)
+    assert np.allclose(est.state_2d, saved_state, atol=0.0)
+
+
+def test_kalman_vectorized_latency_below_half_millisecond() -> None:
+    """Vectorized 21-landmark 2D+3D update must run in < 0.5 ms/frame."""
+    est = KalmanLandmarkEstimator()
+    dt = 1.0 / 60.0
+    z2 = np.full((21, 2), 400.0, dtype=np.float64)
+    z3 = np.full((21, 3), 0.05, dtype=np.float64)
+
+    # Warm-up
+    for _ in range(20):
+        est.update(z2, z3, dt)
+
+    n_iters = 500
+    t0 = time.perf_counter()
+    for _ in range(n_iters):
+        est.update(z2, z3, dt)
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / n_iters
+    assert avg_ms < 0.5, f"Kalman update too slow: {avg_ms:.4f} ms/frame (budget < 0.5 ms)"
+
+
+def test_raw_detector_kalman_kinematics_end_to_end() -> None:
+    """End-to-end [T03] RawHandDetector -> [T04] KalmanLandmarkEstimator -> [T03] Hand3DPose."""
+    width, height = 640, 480
+    sim0 = generate_simulated_hand_pose(t=1.0, width=width, height=height)
+    sim1 = generate_simulated_hand_pose(t=1.0 + 1.0 / 60.0, width=width, height=height)
+
+    fake_lm = _RecordingFakeLandmarker(
+        [
+            _make_fake_mp_result(sim0.landmarks_2d, sim0.world_landmarks_3d, "Right", 0.96),
+            _make_fake_mp_result(sim1.landmarks_2d, sim1.world_landmarks_3d, "Right", 0.97),
+        ]
+    )
+    detector = RawHandDetector(landmarker=fake_lm)
+    kalman = KalmanLandmarkEstimator()
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+
+    det0 = detector.detect_primary(frame, timestamp=1.0)
+    assert det0 is not None
+    est0 = kalman.update(det0.landmarks_pixel, det0.world_landmarks_3d, dt=1.0 / 60.0)
+    assert est0.status == TrackingStatus.MEASURED
+
+    det1 = detector.detect_primary(frame, timestamp=1.0 + 1.0 / 60.0)
+    assert det1 is not None
+    est1 = kalman.update(det1.landmarks_pixel, det1.world_landmarks_3d, dt=1.0 / 60.0)
+    assert est1.status == TrackingStatus.MEASURED
+    assert est1.landmarks_pixel is not None and est1.world_landmarks_3d is not None
+
+    filtered_norm_2d = np.column_stack(
+        (
+            est1.landmarks_pixel[:, 0] / width,
+            est1.landmarks_pixel[:, 1] / height,
+            det1.landmarks_2d[:, 2],
+        )
+    )
+    pose = Hand3DPose(
+        det1.handedness,
+        det1.confidence,
+        filtered_norm_2d,
+        est1.landmarks_pixel,
+        est1.world_landmarks_3d,
+    )
+    assert isinstance(pose, HandPoseProtocol)
+
+
+# ---------------------------------------------------------------------------
 # Architectural Boundary & Runtime Decoupling Tests
 # ---------------------------------------------------------------------------
 
@@ -506,12 +1262,16 @@ def test_python39_compatible_get_type_hints() -> None:
     assert "world_landmarks_3d" in get_type_hints(Hand3DPose.__init__)
     assert "model_path" in get_type_hints(RawHandDetector.__init__)
     assert "frame_bgr" in get_type_hints(RawHandDetector.detect)
+    assert "config" in get_type_hints(KalmanLandmarkEstimator.__init__)
+    assert "dt" in get_type_hints(KalmanLandmarkEstimator.predict)
+    assert "landmarks_pixel" in get_type_hints(KalmanLandmarkEstimator.correct)
+    assert "dt" in get_type_hints(KalmanLandmarkEstimator.update)
 
 
 def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     """
-    1. Importing `src.tracking.kinematics` in a fresh interpreter must NOT load
-       mediapipe, cv2, or matplotlib (verifies PEP 562 lazy loading in __init__.py).
+    1. Importing `src.tracking.kinematics` or `KalmanLandmarkEstimator` in a fresh
+       interpreter must NOT load mediapipe, cv2, or matplotlib (PEP 562 lazy loading).
     2. No file in `src/tracking/` may import `src.legacy_*`.
     """
     repo_root = Path(__file__).resolve().parent.parent
@@ -519,11 +1279,13 @@ def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     # Runtime subprocess isolation check
     probe = (
         "import sys; "
-        "from src.tracking.kinematics import Hand3DPose, generate_simulated_hand_pose; "
+        "from src.tracking import Hand3DPose, KalmanLandmarkEstimator, generate_simulated_hand_pose; "
         "pose = generate_simulated_hand_pose(0.5, 640, 480); "
+        "est = KalmanLandmarkEstimator(); "
+        "out = est.update(pose.landmarks_pixel, pose.world_landmarks_3d, 1/60); "
         "forbidden = [m for m in ('mediapipe', 'cv2', 'matplotlib') if m in sys.modules]; "
         "assert not forbidden, f'Heavy modules eagerly loaded: {forbidden}'; "
-        "assert pose.ref_scale >= 0.04"
+        "assert pose.ref_scale >= 0.04 and out.landmarks_pixel is not None"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe],
@@ -539,6 +1301,7 @@ def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     py_files = sorted(tracking_dir.glob("*.py"))
     assert py_files, "Expected Python modules in src/tracking/"
 
+    pure_numpy_files = {"kinematics.py", "kalman_estimator.py"}
     for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
@@ -547,13 +1310,13 @@ def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
                     assert not alias.name.startswith("src.legacy_"), (
                         f"Forbidden legacy import `{alias.name}` in {py_file.name}"
                     )
-                    if py_file.name == "kinematics.py":
+                    if py_file.name in pure_numpy_files:
                         assert alias.name not in {"mediapipe", "cv2", "matplotlib"}
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
                 assert "legacy_" not in module, (
                     f"Forbidden legacy import `{module}` in {py_file.name}"
                 )
-                if py_file.name == "kinematics.py":
+                if py_file.name in pure_numpy_files:
                     top_pkg = module.split(".")[0]
                     assert top_pkg not in {"mediapipe", "cv2", "matplotlib"}
