@@ -198,6 +198,17 @@ class SceneDemoApp:
                 2,
                 lineType=cv2.LINE_AA,
             )
+            for hx, hy in box.corner_handles().values():
+                ci = (int(round(hx)), int(round(hy)))
+                cv2.circle(frame, ci, 7, (0, 240, 255), -1, lineType=cv2.LINE_AA)
+                cv2.circle(frame, ci, 7, (255, 255, 255), 1, lineType=cv2.LINE_AA)
+
+            dx1, dy1, dx2, dy2 = [int(round(v)) for v in box.delete_button_rect()]
+            cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (40, 40, 235), -1)
+            cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (255, 255, 255), 1)
+            pad = max(4, (dx2 - dx1) // 4)
+            cv2.line(frame, (dx1 + pad, dy1 + pad), (dx2 - pad, dy2 - pad), (255, 255, 255), 2, lineType=cv2.LINE_AA)
+            cv2.line(frame, (dx1 + pad, dy2 - pad), (dx2 - pad, dy1 + pad), (255, 255, 255), 2, lineType=cv2.LINE_AA)
 
         status = (
             f"Tool: {self.tool.value} | Color: {self.color_name} | "
