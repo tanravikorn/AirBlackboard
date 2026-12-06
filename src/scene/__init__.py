@@ -5,14 +5,17 @@ Branch: `feat/scene`
 Tickets: [T07], [T08], [T09], [T10], [T11]
 Exports:
     - [T07] SceneElement, StrokeElement, ShapeElement
+    - [T08] SceneManager
 Planned:
-    - [T08]-[T11] SceneManager, PartialEraser, LassoController
+    - [T09]-[T11] PartialEraser, LassoController
 """
 
 from src.scene.elements import SceneElement, ShapeElement, StrokeElement
+from src.scene.scene_manager import SceneManager
 
 __all__: list[str] = [
     "SceneElement",
-    "StrokeElement",
+    "SceneManager",
     "ShapeElement",
+    "StrokeElement",
 ]
