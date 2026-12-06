@@ -12,6 +12,7 @@ import numpy as np
 
 from src.contracts import CanvasMode, ShapeFitResult
 from src.scene.elements import SceneElement, ShapeElement, StrokeElement
+from src.scene.eraser import PartialEraser
 
 _DARK_BG_BGR: Tuple[int, int, int] = (25, 25, 30)
 _LIGHT_BG_BGR: Tuple[int, int, int] = (245, 245, 248)
@@ -70,10 +71,15 @@ class SceneManager:
 
         self._undo_stack: Deque[List[SceneElement]] = deque(maxlen=self.max_history)
         self._redo_stack: Deque[List[SceneElement]] = deque(maxlen=self.max_history)
+        self._eraser: PartialEraser = PartialEraser()
+        self._erase_gesture_active: bool = False
+        self._erase_snapshot_taken: bool = False
 
         self._dirty_bgra: bool = True
         self._dirty_full: bool = True
+        self._dirty_split: bool = True
         self._cached_dark: Optional[bool] = None
+        self._cached_split_right: Optional[np.ndarray] = None
         self._allocate_buffers(self.width, self.height)
 
     @property
@@ -100,6 +106,7 @@ class SceneManager:
         thickness: int,
     ) -> None:
         """Begin a new active freehand stroke at `(x, y)` (`px`)."""
+        self.end_erase_gesture()
         self.preview_shape = None
         self.active_stroke = StrokeElement(
             points=[(float(pt[0]), float(pt[1]))],
@@ -170,9 +177,45 @@ class SceneManager:
         self.mark_dirty()
         return True
 
+    def begin_erase_gesture(self) -> None:
+        """Start a continuous eraser drag so all hits collapse into 1 Undo snapshot."""
+        self._erase_gesture_active = True
+        self._erase_snapshot_taken = False
+
+    def end_erase_gesture(self) -> None:
+        """End the current continuous eraser drag."""
+        self._erase_gesture_active = False
+        self._erase_snapshot_taken = False
+
     def erase_at(self, pt: Tuple[float, float], radius: float) -> bool:
-        """Erase elements intersecting circle `(pt, radius)` (`px`); wired in `[T09]`."""
-        return False
+        """Erase stroke segments or shapes intersecting `(pt, radius)` (`px`).
+
+        Records 1 Undo snapshot on the first intersecting call during a
+        `begin_erase_gesture()`..`end_erase_gesture()` drag, or per mutating
+        standalone call.
+
+        Args:
+            pt: Eraser center `(ex, ey)` in pixels (`px`).
+            radius: Eraser hit radius in pixels (`px`).
+
+        Returns:
+            `True` if any stroke was split/removed or shape was deleted.
+        """
+        if not self.elements or radius <= 0.0:
+            return False
+
+        next_elements, modified = self._eraser.apply(self.elements, pt, float(radius))
+        if not modified:
+            return False
+
+        if not self._erase_gesture_active or not self._erase_snapshot_taken:
+            self.push_undo_snapshot()
+            if self._erase_gesture_active:
+                self._erase_snapshot_taken = True
+
+        self.elements = next_elements
+        self.mark_dirty()
+        return True
 
     def push_undo_snapshot(self) -> None:
         """Save a deep snapshot of `elements` to Undo history and clear Redo history."""
@@ -189,6 +232,7 @@ class SceneManager:
 
     def clear(self) -> None:
         """Clear all committed elements (recording 1 Undo snapshot when non-empty)."""
+        self.end_erase_gesture()
         self.active_stroke = None
         self.preview_shape = None
         if not self.elements:
@@ -201,6 +245,7 @@ class SceneManager:
         """Invalidate cached drawing buffers so the next render redraws committed elements."""
         self._dirty_bgra = True
         self._dirty_full = True
+        self._dirty_split = True
 
     def render_drawing_layer(self) -> np.ndarray:
         """Return a clean `(H, W, 4)` uint8 BGRA buffer containing only drawings/shapes."""
@@ -255,17 +300,21 @@ class SceneManager:
             return out
 
         if mode == CanvasMode.SPLIT:
-            self._ensure_full_cache()
-            full = self._cached_full if active is None else self._cached_full.copy()
-            if active is not None:
-                active.render(full)
             half_w = fw // 2
             right_w = fw - half_w
             out = np.empty((fh, fw, 3), dtype=np.uint8)
             if half_w > 0:
                 cv2.resize(camera_bgr, (half_w, fh), dst=out[:, :half_w], interpolation=cv2.INTER_LINEAR)
             if right_w > 0:
-                cv2.resize(full, (right_w, fh), dst=out[:, half_w:], interpolation=cv2.INTER_LINEAR)
+                if active is None:
+                    self._ensure_split_right(right_w, fh)
+                    assert self._cached_split_right is not None
+                    out[:, half_w:] = self._cached_split_right
+                else:
+                    self._ensure_full_cache()
+                    full = self._cached_full.copy()
+                    active.render(full)
+                    cv2.resize(full, (right_w, fh), dst=out[:, half_w:], interpolation=cv2.INTER_LINEAR)
             cv2.line(out, (half_w, 0), (half_w, fh), (100, 100, 100), 2)
             return out
 
@@ -279,6 +328,7 @@ class SceneManager:
         """Pop snapshot from `source_stack`, push current clone to `target_stack`, and mark dirty."""
         if not source_stack:
             return False
+        self.end_erase_gesture()
         target_stack.append([el.clone() for el in self.elements])
         self.elements = source_stack.pop()
         self.active_stroke = None
@@ -333,3 +383,18 @@ class SceneManager:
             el.render(self._cached_full)
         self._cached_dark = self.dark_canvas
         self._dirty_full = False
+        self._dirty_split = True
+
+    def _ensure_split_right(self, right_w: int, height: int) -> None:
+        """Cache the resized right-half FULL_CANVAS view for sub-1.2 ms SPLIT mode."""
+        self._ensure_full_cache()
+        if (
+            not self._dirty_split
+            and self._cached_split_right is not None
+            and self._cached_split_right.shape[:2] == (height, right_w)
+        ):
+            return
+        self._cached_split_right = cv2.resize(
+            self._cached_full, (right_w, height), interpolation=cv2.INTER_LINEAR
+        )
+        self._dirty_split = False
