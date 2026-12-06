@@ -1,0 +1,400 @@
+"""
+test_scene.py - Unit tests for Dev 2 (`src.scene`) vector scene graph module.
+
+Covers Ticket [T07] (`src/scene/elements.py`):
+    - Lossless float translation and anchor-based scaling with zero cumulative drift.
+    - Constant stroke thickness across scale transforms.
+    - `ShapeElement.from_fit_result()` construction and validation for all 5 primitives.
+    - Circle-to-ellipse promotion on non-uniform scaling and exact affine transforms
+      for rotated ellipses.
+    - Analytic bounding boxes and densified ~8 px `hit_points()`.
+    - Deep `clone()` isolation and anti-aliased BGRA uint8 rendering.
+    - Module boundary guarantee (zero imports from `src.legacy_*`).
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+from pathlib import Path
+from typing import List, Tuple
+
+import numpy as np
+import pytest
+
+from src.contracts import PALETTE, ShapeFitResult, ShapeType
+from src.scene import SceneElement, ShapeElement, StrokeElement
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _ellipse_implicit_residual(
+    pt: Tuple[float, float],
+    center: Tuple[float, float],
+    axes: Tuple[float, float],
+    angle_deg: float,
+) -> float:
+    """Evaluate `(x_local / rx)^2 + (y_local / ry)^2 - 1.0` for boundary validation."""
+    dx = pt[0] - center[0]
+    dy = pt[1] - center[1]
+    theta = math.radians(angle_deg)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    x_local = dx * cos_t + dy * sin_t
+    y_local = -dx * sin_t + dy * cos_t
+    rx, ry = axes
+    return (x_local / rx) ** 2 + (y_local / ry) ** 2 - 1.0
+
+
+def _sample_ellipse_boundary(
+    center: Tuple[float, float],
+    axes: Tuple[float, float],
+    angle_deg: float,
+    count: int = 24,
+) -> List[Tuple[float, float]]:
+    """Sample analytical points around an ellipse perimeter."""
+    cx, cy = center
+    rx, ry = axes
+    theta = math.radians(angle_deg)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    pts: List[Tuple[float, float]] = []
+    for i in range(count):
+        t = (2.0 * math.pi * i) / count
+        lx = rx * math.cos(t)
+        ly = ry * math.sin(t)
+        pts.append((cx + lx * cos_t - ly * sin_t, cy + lx * sin_t + ly * cos_t))
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# [T07] StrokeElement Tests
+# ---------------------------------------------------------------------------
+
+def test_stroke_lossless_translate_scale_and_constant_thickness() -> None:
+    """Repeated translate/scale/inverse-scale keeps exact float coordinates and constant thickness."""
+    orig_points = [(10.25, 20.5), (45.75, 88.125), (120.5, 42.25)]
+    stroke = StrokeElement(points=orig_points, color_bgr=PALETTE["cyan"], thickness=7)
+    anchor = (33.5, 55.25)
+
+    # Apply multiple forward transforms
+    stroke.translate(18.75, -11.5)
+    stroke.scale(2.5, 0.75, anchor=anchor)
+    stroke.translate(-4.25, 9.5)
+
+    assert stroke.thickness == 7
+
+    # Exact inverse transforms in reverse order
+    stroke.translate(4.25, -9.5)
+    stroke.scale(1.0 / 2.5, 1.0 / 0.75, anchor=anchor)
+    stroke.translate(-18.75, 11.5)
+
+    assert stroke.thickness == 7
+    assert len(stroke.points) == len(orig_points)
+    for actual, expected in zip(stroke.points, orig_points):
+        assert actual[0] == pytest.approx(expected[0], abs=1e-9)
+        assert actual[1] == pytest.approx(expected[1], abs=1e-9)
+
+
+def test_stroke_bbox_empty_single_and_multi_point() -> None:
+    """StrokeElement.bbox() handles empty, 1-point, and N-point strokes with half-thickness padding."""
+    empty = StrokeElement(thickness=6)
+    assert empty.bbox() == (0.0, 0.0, 0.0, 0.0)
+
+    single = StrokeElement(points=[(50.0, 60.0)], thickness=6)
+    assert single.bbox() == pytest.approx((47.0, 57.0, 53.0, 63.0), abs=1e-9)
+
+    thin = StrokeElement(points=[(10.0, 20.0), (110.0, 80.0)], thickness=1)
+    # pad = max(1.0, 1 * 0.5) = 1.0
+    assert thin.bbox() == pytest.approx((9.0, 19.0, 111.0, 81.0), abs=1e-9)
+
+
+def test_stroke_hit_points_densifies_long_sparse_segment() -> None:
+    """hit_points() samples along long 2-point segments at <= ~8 px spacing including endpoints."""
+    stroke = StrokeElement(points=[(0.0, 100.0), (200.0, 100.0)], thickness=4)
+    pts = stroke.hit_points(max_step_px=8.0)
+
+    assert len(pts) >= 26
+    assert pts[0] == pytest.approx((0.0, 100.0), abs=1e-9)
+    assert pts[-1] == pytest.approx((200.0, 100.0), abs=1e-9)
+
+    for p1, p2 in zip(pts, pts[1:]):
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        assert dist <= 8.0 + 1e-6
+
+
+def test_stroke_clone_isolation_and_id_preservation() -> None:
+    """clone() preserves element_id and creates an independent point list."""
+    orig = StrokeElement(points=[(10.0, 20.0), (30.0, 40.0)], color_bgr=PALETTE["green"], thickness=5)
+    cloned = orig.clone()
+
+    assert isinstance(cloned, SceneElement)
+    assert cloned is not orig
+    assert cloned.element_id == orig.element_id
+    assert cloned.color_bgr == orig.color_bgr
+    assert cloned.thickness == orig.thickness
+
+    cloned.add_point((90.0, 90.0))
+    cloned.translate(50.0, -25.0)
+    cloned.scale(2.0, 3.0, anchor=(0.0, 0.0))
+
+    assert orig.points == [(10.0, 20.0), (30.0, 40.0)]
+
+
+def test_stroke_render_bgra() -> None:
+    """StrokeElement.render() draws alpha=255 anti-aliased BGRA pixels cleanly."""
+    canvas = np.zeros((160, 160, 4), dtype=np.uint8)
+
+    # Empty stroke is a safe no-op
+    StrokeElement().render(canvas)
+    assert int(canvas[:, :, 3].max()) == 0
+
+    # 1-point dot
+    dot_color = PALETTE["magenta"]
+    StrokeElement(points=[(30.0, 30.0)], color_bgr=dot_color, thickness=6).render(canvas)
+    assert canvas[30, 30, 3] == 255
+    assert tuple(int(c) for c in canvas[30, 30, :3]) == dot_color
+
+    # Multi-point stroke
+    line_color = PALETTE["yellow"]
+    StrokeElement(
+        points=[(20.0, 100.0), (140.0, 100.0)],
+        color_bgr=line_color,
+        thickness=5,
+    ).render(canvas)
+    assert canvas[100, 80, 3] == 255
+    assert tuple(int(c) for c in canvas[100, 80, :3]) == line_color
+
+
+# ---------------------------------------------------------------------------
+# [T07] ShapeElement Tests
+# ---------------------------------------------------------------------------
+
+def test_shape_from_fit_result_all_primitives_and_invalid_inputs() -> None:
+    """ShapeElement.from_fit_result() handles all 5 valid primitives and rejects invalid fits."""
+    fits = [
+        ShapeFitResult(
+            shape_type=ShapeType.LINE,
+            confidence=0.98,
+            vertices=[(10.0, 20.0), (150.0, 80.0)],
+        ),
+        ShapeFitResult(
+            shape_type=ShapeType.TRIANGLE,
+            confidence=0.95,
+            vertices=[(50.0, 20.0), (120.0, 140.0), (20.0, 140.0)],
+        ),
+        ShapeFitResult(
+            shape_type=ShapeType.RECTANGLE,
+            confidence=0.97,
+            vertices=[(20.0, 20.0), (140.0, 20.0), (140.0, 100.0), (20.0, 100.0)],
+        ),
+        ShapeFitResult(
+            shape_type=ShapeType.CIRCLE,
+            confidence=0.96,
+            center=(80.0, 80.0),
+            axes=(40.0, 42.0),
+        ),
+        ShapeFitResult(
+            shape_type=ShapeType.ELLIPSE,
+            confidence=0.94,
+            center=(90.0, 70.0),
+            axes=(55.0, 30.0),
+            angle_deg=25.0,
+        ),
+    ]
+
+    for fit in fits:
+        el = ShapeElement.from_fit_result(fit, color_bgr=PALETTE["green"], thickness=4)
+        assert el.shape_type == fit.shape_type
+        assert el.color_bgr == PALETTE["green"]
+        assert el.thickness == 4
+
+    # CIRCLE radius normalization
+    circle_el = ShapeElement.from_fit_result(fits[3], color_bgr=PALETTE["cyan"], thickness=5)
+    assert circle_el.axes == pytest.approx((41.0, 41.0), abs=1e-9)
+
+    # Invalid ShapeFitResult rejections
+    invalid_cases = [
+        ShapeFitResult(shape_type=ShapeType.NONE, confidence=1.0),
+        ShapeFitResult(shape_type=ShapeType.CIRCLE, confidence=0.0, center=(10.0, 10.0), axes=(5.0, 5.0)),
+        ShapeFitResult(shape_type=ShapeType.TRIANGLE, confidence=0.9, vertices=[(0.0, 0.0), (1.0, 1.0)]),
+        ShapeFitResult(shape_type=ShapeType.CIRCLE, confidence=0.9, center=None, axes=(10.0, 10.0)),
+        ShapeFitResult(shape_type=ShapeType.ELLIPSE, confidence=0.9, center=(50.0, 50.0), axes=(0.0, 20.0)),
+    ]
+    for bad_fit in invalid_cases:
+        with pytest.raises(ValueError):
+            ShapeElement.from_fit_result(bad_fit)
+
+
+def test_circle_uniform_and_nonuniform_scale_promotion() -> None:
+    """Uniform scale preserves CIRCLE; non-uniform scale promotes CIRCLE -> ELLIPSE."""
+    circle = ShapeElement(
+        shape_type=ShapeType.CIRCLE,
+        color_bgr=PALETTE["red"],
+        thickness=6,
+        center=(100.0, 100.0),
+        axes=(30.0, 30.0),
+    )
+    anchor = (70.0, 70.0)
+
+    # Uniform scale stays CIRCLE
+    circle.scale(2.0, 2.0, anchor=anchor)
+    assert circle.shape_type == ShapeType.CIRCLE
+    assert circle.center == pytest.approx((130.0, 130.0), abs=1e-9)
+    assert circle.axes == pytest.approx((60.0, 60.0), abs=1e-9)
+    assert circle.thickness == 6
+
+    # Non-uniform scale promotes to ELLIPSE
+    circle.scale(1.5, 0.5, anchor=anchor)
+    assert circle.shape_type == ShapeType.ELLIPSE
+    assert circle.center == pytest.approx((160.0, 100.0), abs=1e-9)
+    assert circle.axes == pytest.approx((90.0, 30.0), abs=1e-9)
+    assert circle.angle_deg == pytest.approx(0.0, abs=1e-9)
+    assert circle.thickness == 6
+
+
+def test_rotated_ellipse_exact_affine_scale_and_inverse() -> None:
+    """Non-uniform scaling of a rotated ELLIPSE matches affine boundary points & is invertible."""
+    orig_center = (200.0, 150.0)
+    orig_axes = (80.0, 35.0)
+    orig_angle = 35.0
+    anchor = (120.0, 100.0)
+
+    ellipse = ShapeElement(
+        shape_type=ShapeType.ELLIPSE,
+        color_bgr=PALETTE["blue"],
+        thickness=4,
+        center=orig_center,
+        axes=orig_axes,
+        angle_deg=orig_angle,
+    )
+    orig_bbox = ellipse.bbox()
+    orig_boundary = _sample_ellipse_boundary(orig_center, orig_axes, orig_angle, count=36)
+
+    sx, sy = 2.5, 0.6
+    ellipse.scale(sx, sy, anchor=anchor)
+
+    assert ellipse.center is not None and ellipse.axes is not None
+    expected_center = (
+        anchor[0] + (orig_center[0] - anchor[0]) * sx,
+        anchor[1] + (orig_center[1] - anchor[1]) * sy,
+    )
+    assert ellipse.center[0] == pytest.approx(expected_center[0], abs=1e-9)
+    assert ellipse.center[1] == pytest.approx(expected_center[1], abs=1e-9)
+
+    # Every transformed original boundary point must lie strictly on the new ellipse
+    for ox, oy in orig_boundary:
+        tx = anchor[0] + (ox - anchor[0]) * sx
+        ty = anchor[1] + (oy - anchor[1]) * sy
+        residual = _ellipse_implicit_residual(
+            (tx, ty), ellipse.center, ellipse.axes, ellipse.angle_deg
+        )
+        assert abs(residual) < 1e-9
+
+    # Inverse scale restores exact original geometry
+    ellipse.scale(1.0 / sx, 1.0 / sy, anchor=anchor)
+    assert ellipse.center[0] == pytest.approx(orig_center[0], abs=1e-9)
+    assert ellipse.center[1] == pytest.approx(orig_center[1], abs=1e-9)
+    assert sorted(ellipse.axes, reverse=True) == pytest.approx(
+        sorted(orig_axes, reverse=True), abs=1e-9
+    )
+    assert ellipse.angle_deg == pytest.approx(orig_angle, abs=1e-7)
+    assert ellipse.bbox() == pytest.approx(orig_bbox, abs=1e-9)
+
+
+def test_polygonal_shapes_translate_scale_bbox_and_hit_points() -> None:
+    """LINE, TRIANGLE, RECTANGLE support exact transforms, bbox, and ~8 px hit_points."""
+    rect = ShapeElement(
+        shape_type=ShapeType.RECTANGLE,
+        color_bgr=PALETTE["orange"],
+        thickness=8,
+        vertices=[(10.0, 20.0), (110.0, 20.0), (110.0, 80.0), (10.0, 80.0)],
+    )
+    rect.translate(15.0, -5.0)
+    rect.scale(2.0, 1.5, anchor=(25.0, 15.0))
+    expected_verts = [(25.0, 15.0), (225.0, 15.0), (225.0, 105.0), (25.0, 105.0)]
+    assert rect.vertices is not None
+    for actual_v, expected_v in zip(rect.vertices, expected_verts):
+        assert actual_v == pytest.approx(expected_v, abs=1e-9)
+    # pad = 8 * 0.5 = 4.0
+    assert rect.bbox() == pytest.approx((21.0, 11.0, 229.0, 109.0), abs=1e-9)
+
+    rect_pts = rect.hit_points(max_step_px=8.0)
+    assert len(rect_pts) > 20
+    bx1, by1, bx2, by2 = rect.bbox()
+    for px, py in rect_pts:
+        assert bx1 <= px <= bx2
+        assert by1 <= py <= by2
+
+    # LINE includes both endpoints in hit_points
+    line = ShapeElement(
+        shape_type=ShapeType.LINE,
+        vertices=[(0.0, 0.0), (100.0, 0.0)],
+        thickness=2,
+    )
+    line_pts = line.hit_points(max_step_px=8.0)
+    assert line_pts[0] == pytest.approx((0.0, 0.0), abs=1e-9)
+    assert line_pts[-1] == pytest.approx((100.0, 0.0), abs=1e-9)
+
+
+def test_shape_bbox_encloses_all_rotated_ellipse_hit_points() -> None:
+    """Rotated ellipse bbox() encloses every sampled perimeter point within stroke pad."""
+    ellipse = ShapeElement(
+        shape_type=ShapeType.ELLIPSE,
+        color_bgr=PALETTE["white"],
+        thickness=4,
+        center=(150.0, 150.0),
+        axes=(75.0, 28.0),
+        angle_deg=42.0,
+    )
+    pts = ellipse.hit_points(max_step_px=8.0)
+    assert len(pts) >= 32
+
+    bx1, by1, bx2, by2 = ellipse.bbox()
+    for px, py in pts:
+        assert bx1 <= px <= bx2
+        assert by1 <= py <= by2
+
+
+def test_shape_clone_isolation_and_render_all_five_primitives() -> None:
+    """ShapeElement.clone() isolates mutations and render() draws alpha=255 pixels for all 5 types."""
+    tri = ShapeElement(
+        shape_type=ShapeType.TRIANGLE,
+        color_bgr=PALETTE["green"],
+        thickness=4,
+        vertices=[(50.0, 20.0), (90.0, 90.0), (10.0, 90.0)],
+    )
+    tri_clone = tri.clone()
+    assert tri_clone is not tri
+    assert tri_clone.element_id == tri.element_id
+    tri_clone.translate(100.0, 100.0)
+    assert tri.vertices == [(50.0, 20.0), (90.0, 90.0), (10.0, 90.0)]
+
+    shapes = [
+        ShapeElement(ShapeType.LINE, PALETTE["cyan"], 4, vertices=[(20.0, 20.0), (120.0, 20.0)]),
+        ShapeElement(ShapeType.TRIANGLE, PALETTE["green"], 4, vertices=[(60.0, 40.0), (110.0, 120.0), (20.0, 120.0)]),
+        ShapeElement(ShapeType.RECTANGLE, PALETTE["yellow"], 4, vertices=[(150.0, 20.0), (260.0, 20.0), (260.0, 90.0), (150.0, 90.0)]),
+        ShapeElement(ShapeType.CIRCLE, PALETTE["magenta"], 4, center=(80.0, 220.0), axes=(40.0, 40.0)),
+        ShapeElement(ShapeType.ELLIPSE, PALETTE["red"], 4, center=(210.0, 210.0), axes=(60.0, 30.0), angle_deg=30.0),
+    ]
+    for shape in shapes:
+        layer = np.zeros((300, 300, 4), dtype=np.uint8)
+        shape.render(layer)
+        assert int((layer[:, :, 3] == 255).sum()) > 20
+        opaque_bgr = layer[layer[:, :, 3] == 255][:, :3]
+        assert np.any(np.all(opaque_bgr == np.array(shape.color_bgr, dtype=np.uint8), axis=1))
+
+
+def test_scene_module_has_no_legacy_imports() -> None:
+    """Files inside src/scene/ must never import src.legacy_* modules."""
+    scene_dir = Path(__file__).resolve().parent.parent / "src" / "scene"
+    for py_file in scene_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("src.legacy_"), f"{py_file} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("src.legacy_"), f"{py_file} imports {node.module}"
