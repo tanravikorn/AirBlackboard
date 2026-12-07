@@ -10,9 +10,10 @@ from typing import Deque, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from src.contracts import CanvasMode, ShapeFitResult
+from src.contracts import CanvasMode, PinchState, SelectionBox, ShapeFitResult
 from src.scene.elements import SceneElement, ShapeElement, StrokeElement
 from src.scene.eraser import PartialEraser
+from src.scene.lasso import LassoController
 
 _DARK_BG_BGR: Tuple[int, int, int] = (25, 25, 30)
 _LIGHT_BG_BGR: Tuple[int, int, int] = (245, 245, 248)
@@ -74,6 +75,7 @@ class SceneManager:
         self._eraser: PartialEraser = PartialEraser()
         self._erase_gesture_active: bool = False
         self._erase_snapshot_taken: bool = False
+        self.lasso: LassoController = LassoController()
 
         self._dirty_bgra: bool = True
         self._dirty_full: bool = True
@@ -99,6 +101,24 @@ class SceneManager:
             return []
         return list(self.active_stroke.points)
 
+    @property
+    def selection_box(self) -> Optional[SelectionBox]:
+        """Current Lasso `SelectionBox`, or `None` when nothing is selected."""
+        return self.lasso.selection_box
+
+    @property
+    def lasso_points(self) -> List[Tuple[float, float]]:
+        """Copy of active Lasso polygon loop vertices (`px`)."""
+        return list(self.lasso.lasso_points)
+
+    def handle_lasso(self, pt: Tuple[float, float], pinch_state: PinchState) -> Optional[SelectionBox]:
+        """Route a pointer sample `(pt, pinch_state)` through `LassoController`."""
+        return self.lasso.handle_input(pt, pinch_state, self)
+
+    def clear_selection(self) -> None:
+        """Reset any active Lasso loop or `SelectionBox`."""
+        self.lasso.reset()
+
     def start_stroke(
         self,
         pt: Tuple[float, float],
@@ -107,6 +127,7 @@ class SceneManager:
     ) -> None:
         """Begin a new active freehand stroke at `(x, y)` (`px`)."""
         self.end_erase_gesture()
+        self.lasso.reset()
         self.preview_shape = None
         self.active_stroke = StrokeElement(
             points=[(float(pt[0]), float(pt[1]))],
@@ -214,6 +235,7 @@ class SceneManager:
                 self._erase_snapshot_taken = True
 
         self.elements = next_elements
+        self.lasso.reset()
         self.mark_dirty()
         return True
 
@@ -233,6 +255,7 @@ class SceneManager:
     def clear(self) -> None:
         """Clear all committed elements (recording 1 Undo snapshot when non-empty)."""
         self.end_erase_gesture()
+        self.lasso.reset()
         self.active_stroke = None
         self.preview_shape = None
         if not self.elements:
@@ -302,19 +325,21 @@ class SceneManager:
         if mode == CanvasMode.SPLIT:
             half_w = fw // 2
             right_w = fw - half_w
-            out = np.empty((fh, fw, 3), dtype=np.uint8)
-            if half_w > 0:
-                cv2.resize(camera_bgr, (half_w, fh), dst=out[:, :half_w], interpolation=cv2.INTER_LINEAR)
-            if right_w > 0:
-                if active is None:
-                    self._ensure_split_right(right_w, fh)
-                    assert self._cached_split_right is not None
-                    out[:, half_w:] = self._cached_split_right
-                else:
-                    self._ensure_full_cache()
-                    full = self._cached_full.copy()
-                    active.render(full)
-                    cv2.resize(full, (right_w, fh), dst=out[:, half_w:], interpolation=cv2.INTER_LINEAR)
+            if active is None:
+                self._ensure_split_right(right_w, fh)
+                assert self._cached_split_right is not None
+                right_half = self._cached_split_right
+            else:
+                self._ensure_full_cache()
+                full = self._cached_full.copy()
+                active.render(full)
+                right_half = cv2.resize(full, (right_w, fh), interpolation=cv2.INTER_NEAREST)
+
+            if half_w == 0:
+                return right_half.copy()
+
+            cv2.resize(camera_bgr, (half_w, fh), dst=self._split_cam_half, interpolation=cv2.INTER_NEAREST)
+            out = cv2.hconcat([self._split_cam_half, right_half])
             cv2.line(out, (half_w, 0), (half_w, fh), (100, 100, 100), 2)
             return out
 
@@ -329,6 +354,7 @@ class SceneManager:
         if not source_stack:
             return False
         self.end_erase_gesture()
+        self.lasso.reset()
         target_stack.append([el.clone() for el in self.elements])
         self.elements = source_stack.pop()
         self.active_stroke = None
@@ -345,6 +371,7 @@ class SceneManager:
         self._committed_alpha = np.zeros((height, width), dtype=np.uint8)
         self._committed_mask = np.zeros((height, width), dtype=np.uint8)
         self._cached_full = np.empty((height, width, 3), dtype=np.uint8)
+        self._split_cam_half = np.empty((height, max(1, width // 2), 3), dtype=np.uint8)
         self._cached_dark = None
         self.mark_dirty()
 

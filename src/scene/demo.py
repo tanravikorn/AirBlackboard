@@ -109,6 +109,10 @@ class SceneDemoApp:
                 self.scene.erase_at(pt, self.eraser_radius)
             elif state == PinchState.PINCH_STOP:
                 self.scene.end_erase_gesture()
+            return
+
+        if self.tool == ToolType.LASSO:
+            self.scene.handle_lasso(pt, state)
 
     def handle_key(self, key: int) -> bool:
         """Process a keypress (`cv2.waitKey(1) & 0xFF`); returns `False` to quit."""
@@ -121,8 +125,10 @@ class SceneDemoApp:
                 self.scene.end_erase_gesture()
             if key in (ord("p"), ord("P")):
                 self.tool = ToolType.PEN
+                self.scene.clear_selection()
             elif key in (ord("e"), ord("E")):
                 self.tool = ToolType.ERASER
+                self.scene.clear_selection()
             else:
                 self.tool = ToolType.LASSO
         elif key in (ord("z"), ord("Z")):
@@ -171,11 +177,27 @@ class SceneDemoApp:
         self.scene.end_stroke()
 
     def render_frame(self) -> np.ndarray:
-        """Render the current scene plus minimal sandbox status HUD and eraser cursor."""
+        """Render the current scene plus minimal sandbox status HUD, cursor, and Lasso overlay."""
         frame = self.scene.compose(self._backdrop, self.canvas_mode)
         if self.tool == ToolType.ERASER and self.cursor_xy is not None:
             cx, cy = int(round(self.cursor_xy[0])), int(round(self.cursor_xy[1]))
             cv2.circle(frame, (cx, cy), int(round(self.eraser_radius)), (0, 140, 255), 1, lineType=cv2.LINE_AA)
+
+        lasso_pts = self.scene.lasso_points
+        if len(lasso_pts) >= 2:
+            pts_i = np.round(np.asarray(lasso_pts, dtype=np.float64)).astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(frame, [pts_i], isClosed=False, color=(0, 230, 255), thickness=2, lineType=cv2.LINE_AA)
+
+        box = self.scene.selection_box
+        if box is not None:
+            cv2.rectangle(
+                frame,
+                (int(round(box.x1)), int(round(box.y1))),
+                (int(round(box.x2)), int(round(box.y2))),
+                (0, 240, 255),
+                2,
+                lineType=cv2.LINE_AA,
+            )
 
         status = (
             f"Tool: {self.tool.value} | Color: {self.color_name} | "

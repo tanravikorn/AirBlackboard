@@ -27,11 +27,21 @@ import pytest
 from src.contracts import (
     CanvasMode,
     PALETTE,
+    PinchState,
     SceneManagerProtocol,
+    SelectionBox,
     ShapeFitResult,
     ShapeType,
 )
-from src.scene import PartialEraser, SceneElement, SceneManager, ShapeElement, StrokeElement
+from src.scene import (
+    LassoController,
+    LassoState,
+    PartialEraser,
+    SceneElement,
+    SceneManager,
+    ShapeElement,
+    StrokeElement,
+)
 from src.scene.demo import SceneDemoApp
 
 
@@ -569,7 +579,8 @@ def test_scene_manager_compose_720p_benchmark() -> None:
 
     cam = np.full((720, 1280, 3), 60, dtype=np.uint8)
     for mode in (CanvasMode.OVERLAY, CanvasMode.FULL_CANVAS, CanvasMode.SPLIT):
-        mgr.compose(cam, mode)  # warm up dirty cache
+        for _ in range(3):
+            mgr.compose(cam, mode)  # warm up dirty cache and OS allocations
         t0 = time.perf_counter()
         for _ in range(40):
             mgr.compose(cam, mode)
@@ -702,6 +713,115 @@ def test_demo_sandbox_headless_mouse_pen_erase_undo_render() -> None:
     frame = app.render_frame()
     assert frame.shape == (300, 400, 3) and frame.dtype == np.uint8
     assert app.handle_key(ord("q")) is False
+
+
+# ---------------------------------------------------------------------------
+# [T10] Lasso Polygon Selection & 1-Hand Move Tests
+# ---------------------------------------------------------------------------
+
+def _draw_lasso_loop(
+    mgr: SceneManager,
+    pts: List[Tuple[float, float]],
+) -> Optional[SelectionBox]:
+    """Drive a full Lasso polygon gesture through SceneManager."""
+    mgr.handle_lasso(pts[0], PinchState.PINCH_START)
+    for pt in pts[1:]:
+        mgr.handle_lasso(pt, PinchState.PINCHING)
+    return mgr.handle_lasso(pts[-1], PinchState.PINCH_STOP)
+
+
+def test_lasso_selects_two_strokes_and_one_shape_with_padded_selection_box() -> None:
+    """Circling 2 strokes + 1 shape captures all 3 IDs in SelectionBox with 12 px padding."""
+    mgr = SceneManager(width=600, height=500)
+    s1 = StrokeElement([(100.0, 120.0), (180.0, 120.0)], PALETTE["cyan"], thickness=4)
+    s2 = StrokeElement([(110.0, 160.0), (170.0, 180.0)], PALETTE["green"], thickness=6)
+    sh_in = ShapeElement(ShapeType.CIRCLE, PALETTE["yellow"], thickness=4, center=(150.0, 220.0), axes=(25.0, 25.0))
+    sh_out = ShapeElement(ShapeType.RECTANGLE, PALETTE["red"], thickness=4, vertices=[(420.0, 40.0), (500.0, 40.0), (500.0, 120.0), (420.0, 120.0)])
+    mgr.elements.extend([s1, s2, sh_in, sh_out])
+
+    box = _draw_lasso_loop(mgr, [(60.0, 80.0), (240.0, 80.0), (240.0, 280.0), (60.0, 280.0)])
+    assert box is not None
+    assert set(box.element_ids) == {s1.element_id, s2.element_id, sh_in.element_id}
+    assert sh_out.element_id not in box.element_ids
+    assert mgr.lasso.state == LassoState.SELECTED
+
+    # Expected union bbox + 12.0 px padding
+    expected_boxes = [s1.bbox(), s2.bbox(), sh_in.bbox()]
+    assert box.x1 == pytest.approx(min(b[0] for b in expected_boxes) - 12.0, abs=1e-9)
+    assert box.y1 == pytest.approx(min(b[1] for b in expected_boxes) - 12.0, abs=1e-9)
+    assert box.x2 == pytest.approx(max(b[2] for b in expected_boxes) + 12.0, abs=1e-9)
+    assert box.y2 == pytest.approx(max(b[3] for b in expected_boxes) + 12.0, abs=1e-9)
+
+
+def test_lasso_touch_to_select_and_strict_ratio_modes() -> None:
+    """Default min_inside_ratio=0.0 selects on >=1 touched point; 0.5 enforces >=50% coverage."""
+    mgr = SceneManager(width=500, height=300)
+    long_stroke = StrokeElement([(50.0, 150.0), (250.0, 150.0)], PALETTE["cyan"], thickness=4)
+    mgr.elements.append(long_stroke)
+
+    # Loop covers only x=[210..270] (~20% of the 200 px stroke)
+    partial_loop = [(210.0, 110.0), (270.0, 110.0), (270.0, 190.0), (210.0, 190.0)]
+    box_touch = _draw_lasso_loop(mgr, partial_loop)
+    assert box_touch is not None and box_touch.element_ids == [long_stroke.element_id]
+
+    strict_lasso = LassoController(min_inside_ratio=0.5)
+    strict_lasso.handle_input(partial_loop[0], PinchState.PINCH_START, mgr)
+    for pt in partial_loop[1:]:
+        strict_lasso.handle_input(pt, PinchState.PINCHING, mgr)
+    assert strict_lasso.handle_input(partial_loop[-1], PinchState.PINCH_STOP, mgr) is None
+
+
+def test_lasso_one_hand_move_and_single_undo() -> None:
+    """Dragging inside SelectionBox shifts selected elements by exact (dx, dy) with 1 Undo."""
+    mgr = SceneManager(width=600, height=500)
+    s1 = StrokeElement([(100.0, 100.0), (160.0, 140.0)], PALETTE["cyan"], thickness=4)
+    sh = ShapeElement(ShapeType.RECTANGLE, PALETTE["yellow"], 4, vertices=[(120.0, 160.0), (180.0, 160.0), (180.0, 210.0), (120.0, 210.0)])
+    fixed = StrokeElement([(450.0, 400.0), (500.0, 420.0)], PALETTE["red"], thickness=4)
+    mgr.elements.extend([s1, sh, fixed])
+
+    box = _draw_lasso_loop(mgr, [(70.0, 70.0), (220.0, 70.0), (220.0, 240.0), (70.0, 240.0)])
+    assert box is not None
+    orig_box = (box.x1, box.y1, box.x2, box.y2)
+
+    cx, cy = box.center
+    # Tap without moving inside SelectionBox must not push an empty Undo snapshot
+    mgr.handle_lasso((cx, cy), PinchState.PINCH_START)
+    mgr.handle_lasso((cx, cy), PinchState.PINCH_STOP)
+    assert not mgr.can_undo
+
+    mgr.handle_lasso((cx, cy), PinchState.PINCH_START)
+    assert mgr.lasso.state == LassoState.DRAGGING_MOVE
+    mgr.handle_lasso((cx + 15.0, cy - 10.0), PinchState.PINCHING)
+    mgr.handle_lasso((cx + 45.0, cy - 30.0), PinchState.PINCHING)
+    mgr.handle_lasso((cx + 45.0, cy - 30.0), PinchState.PINCH_STOP)
+
+    assert mgr.lasso.state == LassoState.SELECTED
+    assert s1.points[0] == pytest.approx((145.0, 70.0), abs=1e-9)
+    assert s1.points[1] == pytest.approx((205.0, 110.0), abs=1e-9)
+    assert sh.vertices is not None and sh.vertices[0] == pytest.approx((165.0, 130.0), abs=1e-9)
+    assert fixed.points == [(450.0, 400.0), (500.0, 420.0)]
+    assert (box.x1, box.y1, box.x2, box.y2) == pytest.approx(
+        (orig_box[0] + 45.0, orig_box[1] - 30.0, orig_box[2] + 45.0, orig_box[3] - 30.0), abs=1e-9
+    )
+
+    # Single undo restores original coordinates and clears selection box
+    assert mgr.undo() is True
+    assert mgr.selection_box is None
+    assert mgr.elements[0].points[0] == pytest.approx((100.0, 100.0), abs=1e-9)  # type: ignore[attr-defined]
+
+
+def test_lasso_tap_outside_clears_selection_and_starts_new_loop() -> None:
+    """Tapping outside SelectionBox immediately clears selection and begins a new loop."""
+    mgr = SceneManager(width=500, height=400)
+    mgr.elements.append(StrokeElement([(100.0, 100.0), (150.0, 150.0)], PALETTE["cyan"], 4))
+    assert _draw_lasso_loop(mgr, [(70.0, 70.0), (190.0, 70.0), (190.0, 190.0), (70.0, 190.0)]) is not None
+
+    # Tap outside starts fresh loop and clears selection immediately
+    mgr.handle_lasso((400.0, 350.0), PinchState.PINCH_START)
+    assert mgr.selection_box is None
+    assert mgr.lasso.state == LassoState.DRAWING_LOOP
+    mgr.handle_lasso((400.0, 350.0), PinchState.PINCH_STOP)
+    assert mgr.selection_box is None and mgr.lasso.state == LassoState.IDLE
 
 
 def test_scene_module_has_no_legacy_imports() -> None:
