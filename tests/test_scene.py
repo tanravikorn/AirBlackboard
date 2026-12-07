@@ -17,13 +17,20 @@ from __future__ import annotations
 import ast
 import math
 from pathlib import Path
+import time
 from typing import List, Tuple
 
 import numpy as np
 import pytest
 
-from src.contracts import PALETTE, ShapeFitResult, ShapeType
-from src.scene import SceneElement, ShapeElement, StrokeElement
+from src.contracts import (
+    CanvasMode,
+    PALETTE,
+    SceneManagerProtocol,
+    ShapeFitResult,
+    ShapeType,
+)
+from src.scene import SceneElement, SceneManager, ShapeElement, StrokeElement
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +392,187 @@ def test_shape_clone_isolation_and_render_all_five_primitives() -> None:
         assert int((layer[:, :, 3] == 255).sum()) > 20
         opaque_bgr = layer[layer[:, :, 3] == 255][:, :3]
         assert np.any(np.all(opaque_bgr == np.array(shape.color_bgr, dtype=np.uint8), axis=1))
+
+
+# ---------------------------------------------------------------------------
+# [T08] SceneManager Tests
+# ---------------------------------------------------------------------------
+
+def test_scene_manager_protocol_and_stroke_lifecycle() -> None:
+    """SceneManager satisfies SceneManagerProtocol and deduplicates <2 px stroke points."""
+    mgr = SceneManager(width=200, height=150)
+    assert isinstance(mgr, SceneManagerProtocol)
+
+    mgr.start_stroke((20.0, 40.0), PALETTE["cyan"], thickness=5)
+    mgr.continue_stroke((21.0, 40.5))  # < 2 px -> skipped
+    mgr.continue_stroke((80.0, 40.0))  # >= 2 px -> added
+    assert mgr.active_stroke_points == [(20.0, 40.0), (80.0, 40.0)]
+
+    # Live drawing layer includes active stroke before end_stroke
+    live_layer = mgr.render_drawing_layer()
+    assert live_layer.shape == (150, 200, 4)
+    assert live_layer.dtype == np.uint8
+    assert live_layer[40, 50, 3] == 255
+    live_layer.fill(0)  # caller mutation must not corrupt internal cache
+
+    mgr.end_stroke()
+    assert len(mgr.elements) == 1
+    assert mgr.active_stroke_points == []
+    assert mgr.can_undo
+
+    committed = mgr.render_drawing_layer()
+    assert committed[40, 50, 3] == 255
+
+
+def test_scene_manager_dirty_flag_cache_avoids_redundant_redraws() -> None:
+    """Static frames reuse cached layers without re-invoking element.render()."""
+    mgr = SceneManager(width=160, height=120)
+    stroke = StrokeElement(points=[(10.0, 60.0), (140.0, 60.0)], color_bgr=PALETTE["green"], thickness=4)
+
+    render_calls = 0
+    orig_render = stroke.render
+
+    def counted_render(buf: np.ndarray) -> None:
+        nonlocal render_calls
+        render_calls += 1
+        orig_render(buf)
+
+    stroke.render = counted_render  # type: ignore[method-assign]
+    mgr.elements.append(stroke)
+    mgr.mark_dirty()
+
+    cam = np.zeros((120, 160, 3), dtype=np.uint8)
+    for _ in range(5):
+        mgr.compose(cam, CanvasMode.OVERLAY)
+    assert render_calls == 1
+
+    mgr.mark_dirty()
+    mgr.compose(cam, CanvasMode.OVERLAY)
+    assert render_calls == 2
+
+
+def test_scene_manager_replace_active_with_shape_and_live_preview() -> None:
+    """replace_active_with_shape supports live preview updates and post-commit replacement."""
+    mgr = SceneManager(width=200, height=200)
+    mgr.start_stroke((50.0, 100.0), PALETTE["yellow"], thickness=4)
+    mgr.continue_stroke((150.0, 100.0))
+
+    invalid = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+    assert mgr.replace_active_with_shape(invalid) is False
+
+    fit1 = ShapeFitResult(shape_type=ShapeType.CIRCLE, confidence=0.95, center=(100.0, 100.0), axes=(30.0, 30.0))
+    fit2 = ShapeFitResult(shape_type=ShapeType.CIRCLE, confidence=0.98, center=(100.0, 100.0), axes=(50.0, 50.0))
+    assert mgr.replace_active_with_shape(fit1) is True
+    assert mgr.replace_active_with_shape(fit2) is True  # live drag-resize update
+
+    mgr.end_stroke()
+    assert len(mgr.elements) == 1
+    assert isinstance(mgr.elements[0], ShapeElement)
+    assert mgr.elements[0].axes == pytest.approx((50.0, 50.0), abs=1e-9)
+
+    # Single undo removes the snapped shape cleanly
+    assert mgr.undo() is True
+    assert len(mgr.elements) == 0
+
+    # Post-commit replacement also works on last committed element
+    mgr.redo()
+    rect_fit = ShapeFitResult(
+        shape_type=ShapeType.RECTANGLE,
+        confidence=0.97,
+        vertices=[(20.0, 20.0), (120.0, 20.0), (120.0, 100.0), (20.0, 100.0)],
+    )
+    assert mgr.replace_active_with_shape(rect_fit) is True
+    assert mgr.elements[-1].shape_type == ShapeType.RECTANGLE
+
+
+def test_scene_manager_undo_redo_clear_and_history_cap() -> None:
+    """Undo/Redo restores Draw and Clear steps accurately and honors max_history."""
+    mgr = SceneManager(width=160, height=120, max_history=3)
+    assert not mgr.can_undo and not mgr.can_redo
+    assert mgr.undo() is False and mgr.redo() is False
+
+    # Empty clear adds no history entry
+    mgr.clear()
+    assert not mgr.can_undo
+
+    for idx in range(5):
+        mgr.start_stroke((10.0 + idx * 15, 20.0), PALETTE["cyan"], thickness=4)
+        mgr.continue_stroke((10.0 + idx * 15, 90.0))
+        mgr.end_stroke()
+
+    assert len(mgr.elements) == 5
+    # Cap of 3 allows 3 undos -> leaves 2 elements
+    undo_steps = 0
+    while mgr.undo():
+        undo_steps += 1
+    assert undo_steps == 3
+    assert len(mgr.elements) == 2
+
+    assert mgr.redo() is True
+    assert len(mgr.elements) == 3
+
+    # Clear + Undo restores elements; new draw invalidates redo stack
+    mgr.clear()
+    assert len(mgr.elements) == 0
+    assert mgr.undo() is True
+    assert len(mgr.elements) == 3
+
+    mgr.start_stroke((5.0, 5.0), PALETTE["red"], thickness=3)
+    mgr.end_stroke()
+    assert not mgr.can_redo
+
+
+def test_scene_manager_compose_all_modes_and_resize() -> None:
+    """compose() produces valid BGR frames across OVERLAY, FULL_CANVAS, SPLIT, and resizes."""
+    mgr = SceneManager(width=200, height=120)
+    mgr.start_stroke((40.0, 60.0), PALETTE["magenta"], thickness=6)
+    mgr.continue_stroke((160.0, 60.0))
+    mgr.end_stroke()
+
+    cam = np.full((120, 200, 3), 80, dtype=np.uint8)
+    overlay = mgr.compose(cam, CanvasMode.OVERLAY)
+    assert overlay.shape == (120, 200, 3) and overlay.dtype == np.uint8
+    assert tuple(int(c) for c in overlay[60, 100]) == PALETTE["magenta"]
+    assert tuple(int(c) for c in overlay[10, 10]) == (80, 80, 80)
+
+    full_dark = mgr.compose(cam, CanvasMode.FULL_CANVAS)
+    assert tuple(int(c) for c in full_dark[10, 10]) == (25, 25, 30)
+    assert tuple(int(c) for c in full_dark[60, 100]) == PALETTE["magenta"]
+
+    mgr.dark_canvas = False
+    full_light = mgr.compose(cam, CanvasMode.FULL_CANVAS)
+    assert tuple(int(c) for c in full_light[10, 10]) == (245, 245, 248)
+
+    # Odd width SPLIT mode check
+    odd_cam = np.full((120, 201, 3), 50, dtype=np.uint8)
+    split = mgr.compose(odd_cam, CanvasMode.SPLIT)
+    assert split.shape == (120, 201, 3)
+    assert mgr.width == 201 and mgr.height == 120
+    # Left half reflects camera, right half reflects light canvas background
+    assert tuple(int(c) for c in split[10, 20]) == (50, 50, 50)
+    assert tuple(int(c) for c in split[10, 180]) == (245, 245, 248)
+
+
+def test_scene_manager_compose_720p_benchmark() -> None:
+    """compose() averages < 2.0 ms/frame at 1280x720 across all 3 CanvasModes."""
+    mgr = SceneManager(width=1280, height=720)
+    for i in range(6):
+        mgr.start_stroke((100.0 + i * 160, 120.0), PALETTE["cyan"], thickness=5)
+        mgr.continue_stroke((180.0 + i * 160, 520.0))
+        mgr.end_stroke()
+    mgr.elements.append(
+        ShapeElement(ShapeType.CIRCLE, PALETTE["yellow"], 4, center=(640.0, 360.0), axes=(140.0, 140.0))
+    )
+    mgr.mark_dirty()
+
+    cam = np.full((720, 1280, 3), 60, dtype=np.uint8)
+    for mode in (CanvasMode.OVERLAY, CanvasMode.FULL_CANVAS, CanvasMode.SPLIT):
+        mgr.compose(cam, mode)  # warm up dirty cache
+        t0 = time.perf_counter()
+        for _ in range(40):
+            mgr.compose(cam, mode)
+        avg_ms = (time.perf_counter() - t0) / 40.0 * 1000.0
+        assert avg_ms < 2.0, f"{mode.value} compose averaged {avg_ms:.3f} ms (>= 2.0 ms)"
 
 
 def test_scene_module_has_no_legacy_imports() -> None:
