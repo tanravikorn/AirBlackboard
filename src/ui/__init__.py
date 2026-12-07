@@ -3,7 +3,9 @@ src.ui - Dev 4 Module: Air-Toolbar, HUD, SelectionBox Renderer & Predict-vs-Meas
 
 Branch: `feat/ui-face-capture`
 Tickets: [T17], [T18]
-Exports planned: AirToolbar, HUDOverlay.
+Exports planned: HUDOverlay ([T18]).
 """
 
-__all__: list[str] = []
+from src.ui.toolbar import AirToolbar, ToolbarButton
+
+__all__: list[str] = ["AirToolbar", "ToolbarButton"]
