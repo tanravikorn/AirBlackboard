@@ -28,6 +28,7 @@ from src.contracts import (
     CanvasMode,
     PALETTE,
     PinchState,
+    ResizeHandle,
     SceneManagerProtocol,
     SelectionBox,
     ShapeFitResult,
@@ -822,6 +823,176 @@ def test_lasso_tap_outside_clears_selection_and_starts_new_loop() -> None:
     assert mgr.lasso.state == LassoState.DRAWING_LOOP
     mgr.handle_lasso((400.0, 350.0), PinchState.PINCH_STOP)
     assert mgr.selection_box is None and mgr.lasso.state == LassoState.IDLE
+
+
+# ---------------------------------------------------------------------------
+# [T11] Lasso 4-Corner Resize, Delete Handle & Combined E2E Integration Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "handle, opposite_handle, drag_offset",
+    [
+        (ResizeHandle.TL, ResizeHandle.BR, (-40.0, -30.0)),
+        (ResizeHandle.TR, ResizeHandle.BL, (50.0, -20.0)),
+        (ResizeHandle.BL, ResizeHandle.TR, (-30.0, 40.0)),
+        (ResizeHandle.BR, ResizeHandle.TL, (60.0, 50.0)),
+    ],
+)
+def test_lasso_four_corner_resize_pins_opposite_and_is_lossless(
+    handle: ResizeHandle,
+    opposite_handle: ResizeHandle,
+    drag_offset: Tuple[float, float],
+) -> None:
+    """Dragging any of TL/TR/BL/BR pins opposite corner, avoids float drift, and undoes in 1 step."""
+    mgr = SceneManager(width=800, height=600)
+    stroke = StrokeElement([(200.0, 200.0), (300.0, 280.0)], PALETTE["cyan"], thickness=4)
+    circle = ShapeElement(ShapeType.CIRCLE, PALETTE["yellow"], thickness=4, center=(250.0, 240.0), axes=(30.0, 30.0))
+    mgr.elements.extend([stroke, circle])
+
+    box = _draw_lasso_loop(mgr, [(160.0, 160.0), (340.0, 160.0), (340.0, 320.0), (160.0, 320.0)])
+    assert box is not None
+    orig_anchor = box.corner_handles()[opposite_handle]
+    start_corner = box.corner_handles()[handle]
+    orig_w, orig_h = box.width, box.height
+
+    # Tapping a corner without dragging must NOT push an empty Undo snapshot
+    mgr.handle_lasso(start_corner, PinchState.PINCH_START)
+    mgr.handle_lasso(start_corner, PinchState.PINCH_STOP)
+    assert not mgr.can_undo
+
+    # Multi-frame drag: out -> back to 1.0x -> final target (verifies 1.0x snap-back & zero drift)
+    mgr.handle_lasso(start_corner, PinchState.PINCH_START)
+    assert mgr.lasso.state == LassoState.DRAGGING_RESIZE
+    mgr.handle_lasso((start_corner[0] + drag_offset[0] * 0.4, start_corner[1] + drag_offset[1] * 0.4), PinchState.PINCHING)
+    mgr.handle_lasso(start_corner, PinchState.PINCHING)
+    assert mgr.elements[0].points[0] == pytest.approx((200.0, 200.0), abs=1e-9)  # type: ignore[attr-defined]
+    final_pt = (start_corner[0] + drag_offset[0], start_corner[1] + drag_offset[1])
+    mgr.handle_lasso(final_pt, PinchState.PINCHING)
+    mgr.handle_lasso(final_pt, PinchState.PINCH_STOP)
+
+    assert mgr.lasso.state == LassoState.SELECTED
+    new_box = mgr.selection_box
+    assert new_box is not None
+    assert new_box.corner_handles()[opposite_handle] == pytest.approx(orig_anchor, abs=1e-9)
+
+    expected_sx = new_box.width / orig_w
+    expected_sy = new_box.height / orig_h
+    expected_p0 = (
+        orig_anchor[0] + (200.0 - orig_anchor[0]) * expected_sx,
+        orig_anchor[1] + (200.0 - orig_anchor[1]) * expected_sy,
+    )
+    assert mgr.elements[0].points[0] == pytest.approx(expected_p0, abs=1e-9)  # type: ignore[attr-defined]
+    # Non-uniform resize promotes CIRCLE -> ELLIPSE cleanly
+    if abs(expected_sx - expected_sy) > 1e-6:
+        assert mgr.elements[1].shape_type == ShapeType.ELLIPSE  # type: ignore[attr-defined]
+
+    # Single Undo restores original coordinates and shape type
+    assert mgr.undo() is True
+    assert mgr.elements[0].points[0] == pytest.approx((200.0, 200.0), abs=1e-9)  # type: ignore[attr-defined]
+    assert mgr.elements[1].shape_type == ShapeType.CIRCLE  # type: ignore[attr-defined]
+
+
+def test_lasso_resize_clamps_minimum_size_and_delete_handle() -> None:
+    """Resize clamps >= 24 px past opposite corner, and Delete removes only selected elements."""
+    mgr = SceneManager(width=600, height=500)
+    sel_stroke = StrokeElement([(100.0, 100.0), (180.0, 160.0)], PALETTE["cyan"], thickness=4)
+    keep_stroke = StrokeElement([(400.0, 350.0), (480.0, 390.0)], PALETTE["green"], thickness=4)
+    mgr.elements.extend([sel_stroke, keep_stroke])
+
+    box = _draw_lasso_loop(mgr, [(70.0, 70.0), (210.0, 70.0), (210.0, 200.0), (70.0, 200.0)])
+    assert box is not None
+
+    # Drag BR past TL -> clamped safely to >= 24 px with no inversion/crash
+    br = box.corner_handles()[ResizeHandle.BR]
+    mgr.handle_lasso(br, PinchState.PINCH_START)
+    mgr.handle_lasso((10.0, 10.0), PinchState.PINCHING)
+    mgr.handle_lasso((10.0, 10.0), PinchState.PINCH_STOP)
+
+    clamped = mgr.selection_box
+    assert clamped is not None
+    assert clamped.width == pytest.approx(24.0, abs=1e-9)
+    assert clamped.height == pytest.approx(24.0, abs=1e-9)
+
+    # Tap Delete ('x') button -> deletes only selected stroke, keeps keep_stroke
+    dx1, dy1, dx2, dy2 = clamped.delete_button_rect()
+    del_pt = ((dx1 + dx2) * 0.5, (dy1 + dy2) * 0.5)
+    mgr.handle_lasso(del_pt, PinchState.PINCH_START)
+    assert mgr.selection_box is None
+    assert mgr.lasso.state == LassoState.IDLE
+    assert [el.element_id for el in mgr.elements] == [keep_stroke.element_id]
+
+    # Undo restores the deleted stroke
+    assert mgr.undo() is True
+    assert len(mgr.elements) == 2
+
+
+def test_combined_dev2_end_to_end_workflow() -> None:
+    """Combined integration: Draw -> Snap -> Erase split -> Lasso Select -> Move -> Resize -> Delete -> Undo/Redo -> Render."""
+    app = SceneDemoApp(width=800, height=600)
+
+    # 1. Draw a horizontal stroke and snap a circle via mouse + Replace
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, 100, 400)
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, 250, 400)
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, 400, 400)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, 400, 400)
+    app.scene.start_stroke((200.0, 160.0), PALETTE["yellow"], 5)
+    assert app.scene.replace_active_with_shape(
+        ShapeFitResult(ShapeType.CIRCLE, 0.99, center=(200.0, 160.0), axes=(40.0, 40.0))
+    )
+    app.scene.end_stroke()
+    assert len(app.scene.elements) == 2
+
+    # 2. Partial Erase splits the horizontal stroke into 2 independent segments
+    app.handle_key(ord("e"))
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, 250, 400)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, 250, 400)
+    assert len(app.scene.elements) == 3  # 2 stroke halves + 1 circle
+
+    # 3. Lasso selects left half + circle, moves (+50, +20), resizes BR (+40, +30)
+    app.handle_key(ord("l"))
+    loop = [(60, 100), (260, 100), (260, 440), (60, 440)]
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, *loop[0])
+    for lx, ly in loop[1:]:
+        app.handle_mouse(cv2.EVENT_MOUSEMOVE, lx, ly)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, *loop[-1])
+    assert app.scene.selection_box is not None and len(app.scene.selection_box.element_ids) == 2
+
+    cx, cy = app.scene.selection_box.center
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, int(cx), int(cy))
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, int(cx + 50), int(cy + 20))
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, int(cx + 50), int(cy + 20))
+
+    brx, bry = app.scene.selection_box.corner_handles()[ResizeHandle.BR]
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, int(round(brx)), int(round(bry)))
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, int(round(brx + 40)), int(round(bry + 30)))
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, int(round(brx + 40)), int(round(bry + 30)))
+
+    # Verify visual frame rendering with active SelectionBox + handles + Delete button
+    demo_frame = app.render_frame()
+    assert demo_frame.shape == (600, 800, 3)
+
+    # 4. Delete selected 2 elements via Delete ('x') handle, leaving only right stroke half
+    dx1, dy1, dx2, dy2 = app.scene.selection_box.delete_button_rect()
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, int(round((dx1 + dx2) * 0.5)), int(round((dy1 + dy2) * 0.5)))
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, int(round((dx1 + dx2) * 0.5)), int(round((dy1 + dy2) * 0.5)))
+    assert len(app.scene.elements) == 1
+
+    # 5. Undo back through Delete -> Resize -> Move -> Erase split -> Snap -> Draw, then Redo all
+    steps_undone = 0
+    while app.scene.undo():
+        steps_undone += 1
+    assert steps_undone == 6 and len(app.scene.elements) == 0
+
+    steps_redone = 0
+    while app.scene.redo():
+        steps_redone += 1
+    assert steps_redone == 6 and len(app.scene.elements) == 1
+
+    # Clean BGRA layer and all 3 CanvasModes work at the end
+    assert app.scene.render_drawing_layer().shape == (600, 800, 4)
+    cam = np.zeros((600, 800, 3), dtype=np.uint8)
+    for mode in (CanvasMode.OVERLAY, CanvasMode.SPLIT, CanvasMode.FULL_CANVAS):
+        assert app.scene.compose(cam, mode).shape == (600, 800, 3)
 
 
 def test_scene_module_has_no_legacy_imports() -> None:

@@ -5,7 +5,7 @@ lasso.py - GoodNotes-style Lasso polygon selection and 1-hand manipulation.
 from __future__ import annotations
 
 from enum import Enum
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 _MIN_LOOP_STEP_SQ: float = 9.0
 _MIN_LOOP_SPAN_PX: float = 5.0
+_CORNER_HANDLES = (ResizeHandle.TL, ResizeHandle.TR, ResizeHandle.BL, ResizeHandle.BR)
 
 
 class LassoState(Enum):
@@ -27,16 +28,17 @@ class LassoState(Enum):
     DRAWING_LOOP = "DRAWING_LOOP"
     SELECTED = "SELECTED"
     DRAGGING_MOVE = "DRAGGING_MOVE"
+    DRAGGING_RESIZE = "DRAGGING_RESIZE"
 
 
 class LassoController:
-    """State machine managing Lasso loop selection, `SelectionBox`, and 1-hand move.
+    """State machine managing Lasso loop selection, 1-hand move, 4-corner resize, and delete.
 
     Attributes:
         box_padding (float): Margin added around selected elements' union `bbox()` (`px`).
         min_inside_ratio (float): Fraction of sampled `hit_points()` required inside the
             lasso loop (`0.0` = GoodNotes touch-to-select `>= 1` point; `0.5` = `>= 50%`).
-        min_resize_px (float): Minimum allowed width/height (`px`) reserved for `[T11]`.
+        min_resize_px (float): Minimum allowed `SelectionBox` width/height (`px`) during resize.
         state (LassoState): Active controller state.
         lasso_points (List[Tuple[float, float]]): In-progress selection polygon vertices (`px`).
         selection_box (Optional[SelectionBox]): Active selection bounds and handles, or `None`.
@@ -65,13 +67,28 @@ class LassoController:
         self._last_drag_pt: Optional[Tuple[float, float]] = None
         self._move_snapshot_taken: bool = False
 
+        self._resize_handle: ResizeHandle = ResizeHandle.NONE
+        self._resize_anchor: Optional[Tuple[float, float]] = None
+        self._resize_orig_box: Optional[Tuple[float, float, float, float]] = None
+        self._resize_orig_elements: Dict[str, SceneElement] = {}
+        self._resize_snapshot_taken: bool = False
+
     def reset(self) -> None:
-        """Clear selection loop, active `SelectionBox`, and drag state back to `IDLE`."""
+        """Clear selection loop, active `SelectionBox`, and drag/resize state back to `IDLE`."""
         self.state = LassoState.IDLE
         self.lasso_points.clear()
         self.selection_box = None
         self._last_drag_pt = None
         self._move_snapshot_taken = False
+        self._clear_resize_state()
+
+    def _clear_resize_state(self) -> None:
+        """Clear cached initial snapshots used during 4-corner resize."""
+        self._resize_handle = ResizeHandle.NONE
+        self._resize_anchor = None
+        self._resize_orig_box = None
+        self._resize_orig_elements.clear()
+        self._resize_snapshot_taken = False
 
     def handle_input(
         self,
@@ -115,10 +132,14 @@ class LassoController:
                 return None
             if pinch_state == PinchState.PINCH_START:
                 handle = self.selection_box.hit_test((x, y))
-                if handle == ResizeHandle.MOVE:
+                if handle == ResizeHandle.DELETE:
+                    self._delete_selected(scene)
+                elif handle == ResizeHandle.MOVE:
                     self._last_drag_pt = (x, y)
                     self._move_snapshot_taken = False
                     self.state = LassoState.DRAGGING_MOVE
+                elif handle in _CORNER_HANDLES:
+                    self._begin_resize(handle, scene)
                 elif handle == ResizeHandle.NONE:
                     self._start_loop((x, y))
             return self.selection_box
@@ -134,7 +155,100 @@ class LassoController:
                 self.state = LassoState.SELECTED if self.selection_box is not None else LassoState.IDLE
             return self.selection_box
 
+        if self.state == LassoState.DRAGGING_RESIZE:
+            if pinch_state == PinchState.PINCHING:
+                self._apply_resize(x, y, scene)
+            elif pinch_state in (PinchState.PINCH_STOP, PinchState.HOVER):
+                if pinch_state == PinchState.PINCH_STOP:
+                    self._apply_resize(x, y, scene)
+                self._clear_resize_state()
+                self.state = LassoState.SELECTED if self.selection_box is not None else LassoState.IDLE
+            return self.selection_box
+
         return self.selection_box
+
+    def _delete_selected(self, scene: SceneManager) -> None:
+        """Record Undo snapshot, delete selected elements, and clear selection."""
+        if self.selection_box is None:
+            self.reset()
+            return
+        scene.push_undo_snapshot()
+        selected_ids: Set[str] = set(self.selection_box.element_ids)
+        scene.elements = [el for el in scene.elements if el.element_id not in selected_ids]
+        scene.mark_dirty()
+        self.reset()
+
+    def _begin_resize(self, handle: ResizeHandle, scene: SceneManager) -> None:
+        """Snapshot initial element geometries and pin opposite corner as scaling anchor."""
+        assert self.selection_box is not None
+        box = self.selection_box
+        anchors = {
+            ResizeHandle.TL: (box.x2, box.y2),
+            ResizeHandle.TR: (box.x1, box.y2),
+            ResizeHandle.BL: (box.x2, box.y1),
+            ResizeHandle.BR: (box.x1, box.y1),
+        }
+        selected_ids: Set[str] = set(box.element_ids)
+        self._resize_handle = handle
+        self._resize_anchor = anchors[handle]
+        self._resize_orig_box = (box.x1, box.y1, box.x2, box.y2)
+        self._resize_orig_elements = {
+            el.element_id: el.clone() for el in scene.elements if el.element_id in selected_ids
+        }
+        self._resize_snapshot_taken = False
+        self.state = LassoState.DRAGGING_RESIZE
+
+    def _apply_resize(self, x: float, y: float, scene: SceneManager) -> None:
+        """Scale selected elements from initial snapshot around locked opposite corner."""
+        if (
+            self.selection_box is None
+            or self._resize_anchor is None
+            or self._resize_orig_box is None
+        ):
+            return
+
+        ax, ay = self._resize_anchor
+        ox1, oy1, ox2, oy2 = self._resize_orig_box
+        orig_w = max(1e-6, ox2 - ox1)
+        orig_h = max(1e-6, oy2 - oy1)
+
+        if self._resize_handle in (ResizeHandle.TL, ResizeHandle.BL):
+            nx1, nx2 = min(x, ax - self.min_resize_px), ax
+        else:
+            nx1, nx2 = ax, max(x, ax + self.min_resize_px)
+
+        if self._resize_handle in (ResizeHandle.TL, ResizeHandle.TR):
+            ny1, ny2 = min(y, ay - self.min_resize_px), ay
+        else:
+            ny1, ny2 = ay, max(y, ay + self.min_resize_px)
+
+        sx = (nx2 - nx1) / orig_w
+        sy = (ny2 - ny1) / orig_h
+        if abs(sx - 1.0) <= 1e-9 and abs(sy - 1.0) <= 1e-9 and not self._resize_snapshot_taken:
+            return
+
+        if not self._resize_snapshot_taken:
+            scene.push_undo_snapshot()
+            self._resize_snapshot_taken = True
+
+        for idx, el in enumerate(scene.elements):
+            orig = self._resize_orig_elements.get(el.element_id)
+            if orig is not None:
+                scaled = orig.clone()
+                scaled.scale(sx, sy, (ax, ay))
+                scene.elements[idx] = scaled
+
+        box = self.selection_box
+        self.selection_box = SelectionBox(
+            element_ids=list(box.element_ids),
+            x1=nx1,
+            y1=ny1,
+            x2=nx2,
+            y2=ny2,
+            handle_radius=box.handle_radius,
+            delete_btn_size=box.delete_btn_size,
+        )
+        scene.mark_dirty()
 
     def _apply_move_delta(self, x: float, y: float, scene: SceneManager) -> None:
         """Translate selected elements and `selection_box` by delta from `_last_drag_pt`."""
@@ -160,9 +274,7 @@ class LassoController:
 
     def _start_loop(self, pt: Tuple[float, float]) -> None:
         """Clear any prior selection and start a fresh lasso polygon loop."""
-        self.selection_box = None
-        self._last_drag_pt = None
-        self._move_snapshot_taken = False
+        self.reset()
         self.lasso_points = [pt]
         self.state = LassoState.DRAWING_LOOP
 
