@@ -4,17 +4,19 @@ src.tracking - Dev 1 Module: Predict-Correct Hand Tracking, 3D Kinematics & Dwel
 Branch: `feat/tracking`
 Tickets: [T03], [T04], [T05], [T06]
 Exports planned: Hand3DPose, RawHandDetection, RawHandDetector,
-KalmanLandmarkEstimator, TrackingPipeline.
+KalmanConfig, KalmanEstimate, KalmanLandmarkEstimator, TrackingPipeline.
 
 Uses PEP 562 lazy loading for MediaPipe/OpenCV-backed symbols (`RawHandDetection`,
 `RawHandDetector`) so pure-NumPy imports such as `import src.tracking.kinematics`
-never pull MediaPipe, OpenCV, or Matplotlib into `sys.modules`.
+or `from src.tracking import KalmanLandmarkEstimator` never pull MediaPipe,
+OpenCV, or Matplotlib into `sys.modules`.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, List
 
+from .kalman_estimator import KalmanConfig, KalmanEstimate, KalmanLandmarkEstimator
 from .kinematics import Hand3DPose, generate_simulated_hand_pose
 
 if TYPE_CHECKING:
@@ -25,6 +27,9 @@ _LAZY_DETECTOR_EXPORTS = frozenset({"RawHandDetection", "RawHandDetector"})
 __all__ = [
     "Hand3DPose",
     "generate_simulated_hand_pose",
+    "KalmanConfig",
+    "KalmanEstimate",
+    "KalmanLandmarkEstimator",
     "RawHandDetection",
     "RawHandDetector",
 ]
