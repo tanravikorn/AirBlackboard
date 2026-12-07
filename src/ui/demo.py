@@ -6,6 +6,8 @@ Run:  python -m src.ui.demo [--width 1280 --height 720]
 Mouse stands in for the tracked hand:
 - Move            -> hover (hold still ~0.7 s on a button to dwell-activate)
 - Left press      -> PINCH_START (instant tap), hold -> PINCHING, release -> PINCH_STOP
+- Pen: press-drag to draw (demo-only ink, not Dev 2's SceneManager); Eraser: drag over strokes
+- Z / Y undo / redo, C clear, E eraser, P pen (toolbar buttons work too)
 - Hold still while pressed -> Hold-to-Snap dwell ring
 - Lasso tool: drag a loop -> SelectionBox; hover handles; click the red x to delete
 - D debug overlay (noisy simulated measurement, prior, corrected; spikes get GATED)
@@ -30,6 +32,7 @@ import numpy as np
 
 from src.contracts import (
     AppStateSnapshot,
+    PALETTE,
     CanvasMode,
     HandTrackingFrame,
     PinchState,
@@ -41,7 +44,7 @@ from src.contracts import (
     UIAction,
     UIActionType,
 )
-from src.capture import CaptureController
+from src.capture import CaptureController, alpha_over
 from src.ui.hud import HUDOverlay
 from src.ui.toolbar import AirToolbar
 
@@ -158,10 +161,117 @@ class _SimTracker:
         return tuple(z), tuple(prior), tuple(post), TrackingStatus.MEASURED
 
 
+Stroke = Tuple[Tuple[Tuple[float, float], ...], Tuple[int, int, int], int]
+
+
+class _DemoInk:
+    """
+    Throw-away stroke store so the sandbox can be drawn in. It only stands in for
+    Dev 2's SceneManager (no vectors, shapes or partial erase): whole strokes are
+    kept as point tuples, erasing removes any stroke the eraser touches, and
+    undo/redo restore snapshots of the stroke list.
+    """
+
+    def __init__(self) -> None:
+        self.strokes: List[Stroke] = []
+        self._active: Optional[List[Tuple[float, float]]] = None
+        self._style: Tuple[Tuple[int, int, int], int] = ((255, 255, 255), 5)
+        self._undo: List[List[Stroke]] = []
+        self._redo: List[List[Stroke]] = []
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    @property
+    def drawing(self) -> bool:
+        return self._active is not None
+
+    def _checkpoint(self) -> None:
+        self._undo.append(list(self.strokes))
+        self._redo.clear()
+
+    def begin(self, pt: Tuple[float, float], color: Tuple[int, int, int], thickness: int) -> None:
+        self._active, self._style = [pt], (color, max(int(thickness), 1))
+
+    def extend(self, pt: Tuple[float, float]) -> None:
+        if self._active is not None and math.dist(self._active[-1], pt) >= 1.0:
+            self._active.append(pt)
+
+    def end(self) -> None:
+        if self._active:
+            self._checkpoint()
+            self.strokes.append((tuple(self._active), *self._style))
+        self._active = None
+
+    def erase_at(self, pt: Tuple[float, float], radius: float) -> bool:
+        keep = [s for s in self.strokes
+                if min(math.dist(p, pt) for p in s[0]) > radius + s[2] / 2]
+        if len(keep) == len(self.strokes):
+            return False
+        self._checkpoint()
+        self.strokes = keep
+        return True
+
+    def undo(self) -> None:
+        if self._undo:
+            self._redo.append(list(self.strokes))
+            self.strokes = self._undo.pop()
+
+    def redo(self) -> None:
+        if self._redo:
+            self._undo.append(list(self.strokes))
+            self.strokes = self._redo.pop()
+
+    def clear(self) -> None:
+        if self.strokes:
+            self._checkpoint()
+            self.strokes = []
+
+    def render_bgra(self, width: int, height: int) -> np.ndarray:
+        """Drawing layer in the BGRA format CleanCaptureExporter expects."""
+        layer = np.zeros((height, width, 4), dtype=np.uint8)
+        items = list(self.strokes)
+        if self._active:
+            items.append((tuple(self._active), *self._style))
+        for pts, color, thickness in items:
+            arr = np.round(np.asarray(pts)).astype(np.int32)
+            if len(arr) == 1:
+                cv2.circle(layer, tuple(int(v) for v in arr[0]), max(thickness // 2, 1), (*color, 255), -1, cv2.LINE_AA)
+            else:
+                cv2.polylines(layer, [arr], False, (*color, 255), thickness, cv2.LINE_AA)
+        return layer
+
+
 def _background(width: int, height: int) -> np.ndarray:
     yy, xx = np.mgrid[0:height, 0:width]
     return np.dstack([xx * 120 // width + 40, yy * 120 // height + 60,
                       np.full_like(xx, 90)]).astype(np.uint8)
+
+
+_KEY_ACTIONS = {
+    ord("z"): UIAction(UIActionType.UNDO), ord("Z"): UIAction(UIActionType.UNDO),
+    ord("y"): UIAction(UIActionType.REDO), ord("Y"): UIAction(UIActionType.REDO),
+    ord("c"): UIAction(UIActionType.CLEAR), ord("C"): UIAction(UIActionType.CLEAR),
+    ord("e"): UIAction(UIActionType.SET_TOOL, ToolType.ERASER),
+    ord("E"): UIAction(UIActionType.SET_TOOL, ToolType.ERASER),
+    ord("p"): UIAction(UIActionType.SET_TOOL, ToolType.PEN),
+    ord("P"): UIAction(UIActionType.SET_TOOL, ToolType.PEN),
+}
+
+
+def _apply_ink(ink: _DemoInk, action: UIAction) -> None:
+    t = action.action_type
+    if t is UIActionType.UNDO:
+        ink.undo()
+    elif t is UIActionType.REDO:
+        ink.redo()
+    elif t is UIActionType.CLEAR:
+        ink.clear()
 
 
 def main() -> None:
@@ -175,7 +285,8 @@ def main() -> None:
     hud = HUDOverlay()
     capture = CaptureController()
     tracker = _SimTracker()
-    state = AppStateSnapshot(can_undo=True)
+    state = AppStateSnapshot()
+    ink = _DemoInk()
     mouse = _Mouse()
     bg = _background(width, height)
     lasso: List[Tuple[float, float]] = []
@@ -196,6 +307,7 @@ def main() -> None:
         if action is not None:
             if action.action_type is UIActionType.CAPTURE_SAVE:
                 capture.request(now)
+            _apply_ink(ink, action)
             state = apply_action(state, action)
             value = getattr(action.value, "name", action.value)
             print(f"[{now:9.2f}] {action.action_type.name}" + (f"({value})" if value is not None else ""))
@@ -212,19 +324,23 @@ def main() -> None:
         else:
             dwell_anchor = None
 
+        # Ink and lasso follow the mouse itself: a mouse can teleport, and the fake
+        # tracker's outlier gate would otherwise start strokes at a stale position.
+        pen = mouse.xy
+
         # Lasso stand-in for SceneManager: drag a loop -> SelectionBox.
         over_toolbar = toolbar.is_cursor_over_toolbar
-        if state.active_tool is ToolType.LASSO and cursor is not None and not over_toolbar:
+        if state.active_tool is ToolType.LASSO and pen is not None and not over_toolbar:
             box = state.selection_box
             if pinch is PinchState.PINCH_START:
-                hit = box.hit_test(cursor) if box is not None else ResizeHandle.NONE
+                hit = box.hit_test(pen) if box is not None else ResizeHandle.NONE
                 if hit is ResizeHandle.DELETE:
                     state = replace(state, selection_box=None)
                 elif hit is ResizeHandle.NONE:
                     state = replace(state, selection_box=None)
-                    lasso = [cursor]
+                    lasso = [pen]
             elif pinch is PinchState.PINCHING and lasso:
-                lasso.append(cursor)
+                lasso.append(pen)
             elif pinch is PinchState.PINCH_STOP and lasso:
                 xs, ys = [p[0] for p in lasso], [p[1] for p in lasso]
                 if len(lasso) > 3 and max(xs) - min(xs) > 10 and max(ys) - min(ys) > 10:
@@ -233,13 +349,26 @@ def main() -> None:
         elif state.active_tool is not ToolType.LASSO:
             lasso = []
 
+        # Demo-only ink (stand-in for SceneManager): pen draws, eraser removes strokes.
+        if pen is None or pinch in (PinchState.PINCH_STOP, PinchState.HOVER):
+            ink.end()
+        elif state.active_tool is ToolType.PEN:
+            if pinch is PinchState.PINCH_START and not over_toolbar:
+                ink.begin(pen, PALETTE[state.active_color_name], state.brush_size)
+            elif pinch is PinchState.PINCHING and ink.drawing:
+                ink.extend(pen)
+        elif state.active_tool is ToolType.ERASER and not over_toolbar:
+            ink.erase_at(pen, state.eraser_size / 2)
+        drawing_bgra = ink.render_bgra(width, height)
+
         if capture.poll(now):
-            empty = np.zeros((height, width, 4), dtype=np.uint8)
-            capture.capture(bg, empty, None, now)
+            capture.capture(bg, drawing_bgra, None, now)
 
         state = replace(
             state,
             lasso_points=list(lasso),
+            can_undo=ink.can_undo,
+            can_redo=ink.can_redo,
             countdown_remaining_sec=capture.countdown_remaining(now),
             toast_message=capture.toast_message(now),
         )
@@ -257,7 +386,7 @@ def main() -> None:
             dwell_duration_sec=dwell,
         )
 
-        frame = bg.copy()
+        frame = alpha_over(bg, drawing_bgra)
         toolbar.draw(frame, state)
         hud.draw(frame, tracking, state, fps=fps, flash_alpha=capture.flash_alpha(now),
                  top_inset=toolbar.toolbar_rect[3])
@@ -282,6 +411,10 @@ def main() -> None:
             state = apply_action(state, UIAction(UIActionType.SET_TOOL, ToolType.LASSO))
         elif key in (ord("s"), ord("S")):
             capture.request(now)
+        elif key in _KEY_ACTIONS:
+            action = _KEY_ACTIONS[key]
+            _apply_ink(ink, action)
+            state = apply_action(state, action)
         if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             break
 
