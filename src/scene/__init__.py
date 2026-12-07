@@ -6,14 +6,17 @@ Tickets: [T07], [T08], [T09], [T10], [T11]
 Exports:
     - [T07] SceneElement, StrokeElement, ShapeElement
     - [T08] SceneManager
+    - [T09] PartialEraser
 Planned:
-    - [T09]-[T11] PartialEraser, LassoController
+    - [T10]-[T11] LassoController
 """
 
 from src.scene.elements import SceneElement, ShapeElement, StrokeElement
+from src.scene.eraser import PartialEraser
 from src.scene.scene_manager import SceneManager
 
 __all__: list[str] = [
+    "PartialEraser",
     "SceneElement",
     "SceneManager",
     "ShapeElement",

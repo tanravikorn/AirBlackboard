@@ -20,6 +20,7 @@ from pathlib import Path
 import time
 from typing import List, Tuple
 
+import cv2
 import numpy as np
 import pytest
 
@@ -30,7 +31,8 @@ from src.contracts import (
     ShapeFitResult,
     ShapeType,
 )
-from src.scene import SceneElement, SceneManager, ShapeElement, StrokeElement
+from src.scene import PartialEraser, SceneElement, SceneManager, ShapeElement, StrokeElement
+from src.scene.demo import SceneDemoApp
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +575,133 @@ def test_scene_manager_compose_720p_benchmark() -> None:
             mgr.compose(cam, mode)
         avg_ms = (time.perf_counter() - t0) / 40.0 * 1000.0
         assert avg_ms < 2.0, f"{mode.value} compose averaged {avg_ms:.3f} ms (>= 2.0 ms)"
+
+
+# ---------------------------------------------------------------------------
+# [T09] Partial Segment Eraser & Mouse Sandbox Tests
+# ---------------------------------------------------------------------------
+
+def test_partial_eraser_splits_sparse_stroke_into_two_independent_fragments() -> None:
+    """Erasing across the middle of a sparse 2-point stroke splits it cleanly with no stray connector."""
+    mgr = SceneManager(width=400, height=300)
+    target = StrokeElement(points=[(20.0, 100.0), (320.0, 100.0)], color_bgr=PALETTE["cyan"], thickness=6)
+    untouched = StrokeElement(points=[(20.0, 220.0), (320.0, 220.0)], color_bgr=PALETTE["green"], thickness=4)
+    untouched_id = untouched.element_id
+    target_id = target.element_id
+    mgr.elements.extend([target, untouched])
+    mgr.mark_dirty()
+
+    assert mgr.erase_at((170.0, 100.0), radius=24.0) is True
+    assert len(mgr.elements) == 3
+
+    left, right, kept = mgr.elements
+    assert isinstance(left, StrokeElement) and isinstance(right, StrokeElement)
+    assert len(left.points) == 2 and len(right.points) == 2  # analytic split, zero point bloat
+    assert left.element_id != right.element_id
+    assert left.element_id != target_id and right.element_id != target_id
+    assert kept.element_id == untouched_id
+    assert left.color_bgr == PALETTE["cyan"] and left.thickness == 6
+    assert max(x for x, _ in left.points) < 150.0
+    assert min(x for x, _ in right.points) > 190.0
+
+    # Exact tangent kiss leaves stroke untouched with original ID
+    assert mgr.erase_at((260.0, 220.0 + 2.0 + 10.0), radius=10.0) is False
+    assert mgr.elements[-1].element_id == untouched_id
+
+    # Rendered layer has transparent gap where erased
+    layer = mgr.render_drawing_layer()
+    assert layer[100, 170, 3] == 0
+    assert layer[100, 60, 3] == 255
+    assert layer[100, 280, 3] == 255
+
+
+def test_partial_eraser_removes_shapes_only_when_outline_is_hit() -> None:
+    """PartialEraser deletes ShapeElements on outline intersection, not hollow interior misses."""
+    eraser = PartialEraser()
+    shapes = [
+        ShapeElement(ShapeType.LINE, PALETTE["cyan"], 4, vertices=[(20.0, 20.0), (120.0, 20.0)]),
+        ShapeElement(ShapeType.TRIANGLE, PALETTE["green"], 4, vertices=[(150.0, 20.0), (210.0, 110.0), (90.0, 110.0)]),
+        ShapeElement(ShapeType.RECTANGLE, PALETTE["yellow"], 4, vertices=[(240.0, 20.0), (360.0, 20.0), (360.0, 120.0), (240.0, 120.0)]),
+        ShapeElement(ShapeType.CIRCLE, PALETTE["magenta"], 4, center=(100.0, 220.0), axes=(50.0, 50.0)),
+        ShapeElement(ShapeType.ELLIPSE, PALETTE["red"], 4, center=(260.0, 220.0), axes=(60.0, 30.0), angle_deg=25.0),
+    ]
+
+    # Hollow centers miss circle & rectangle outlines
+    _, hit_circle_center = eraser.apply([shapes[3]], (100.0, 220.0), radius=15.0)
+    _, hit_rect_center = eraser.apply([shapes[2]], (300.0, 70.0), radius=15.0)
+    assert hit_circle_center is False and hit_rect_center is False
+
+    # Outline hits remove each primitive cleanly
+    outline_pts = [
+        (70.0, 20.0),      # LINE
+        (150.0, 110.0),    # TRIANGLE bottom edge
+        (240.0, 70.0),     # RECTANGLE left edge
+        (150.0, 220.0),    # CIRCLE right perimeter
+        shapes[4].hit_points()[0],  # ELLIPSE perimeter
+    ]
+    for shape, hit_pt in zip(shapes, outline_pts):
+        remaining, hit = eraser.apply([shape], hit_pt, radius=12.0)
+        assert hit is True and remaining == []
+
+
+def test_scene_manager_continuous_erase_gesture_single_undo() -> None:
+    """A continuous eraser drag records exactly 1 Undo snapshot and ignores empty misses."""
+    mgr = SceneManager(width=400, height=200)
+    mgr.start_stroke((30.0, 100.0), PALETTE["cyan"], thickness=5)
+    mgr.continue_stroke((330.0, 100.0))
+    mgr.end_stroke()
+    orig_id = mgr.elements[0].element_id
+
+    # Miss on empty canvas creates no Undo snapshot
+    mgr.begin_erase_gesture()
+    assert mgr.erase_at((200.0, 20.0), radius=15.0) is False
+    assert len(mgr._undo_stack) == 1  # only the initial draw snapshot
+
+    # Dragging across multiple points splits once and takes only 1 additional snapshot
+    assert mgr.erase_at((180.0, 100.0), radius=18.0) is True
+    assert mgr.erase_at((195.0, 100.0), radius=18.0) is True
+    assert mgr.erase_at((210.0, 100.0), radius=18.0) is True
+    mgr.end_erase_gesture()
+
+    assert len(mgr.elements) == 2
+    assert len(mgr._undo_stack) == 2
+
+    # 1 Undo restores the entire original stroke intact
+    assert mgr.undo() is True
+    assert len(mgr.elements) == 1
+    assert mgr.elements[0].element_id == orig_id
+    assert mgr.redo() is True
+    assert len(mgr.elements) == 2
+
+
+def test_demo_sandbox_headless_mouse_pen_erase_undo_render() -> None:
+    """SceneDemoApp works headlessly with mouse Pen/Erase drags, Undo/Redo, and rendering."""
+    app = SceneDemoApp(width=400, height=300)
+
+    # Draw horizontal line via mouse
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, 40, 150)
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, 200, 150)
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, 340, 150)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, 340, 150)
+    assert len(app.scene.elements) == 1
+
+    # Switch to Eraser ('E') and split stroke via mouse drag
+    assert app.handle_key(ord("e")) is True
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, 190, 150)
+    app.handle_mouse(cv2.EVENT_MOUSEMOVE, 195, 150)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, 195, 150)
+    assert len(app.scene.elements) == 2
+
+    # Undo ('Z') -> 1 stroke; insert sample shape ('S') -> 2 elements; cycle CanvasMode ('T')
+    assert app.handle_key(ord("z")) is True
+    assert len(app.scene.elements) == 1
+    assert app.handle_key(ord("s")) is True
+    assert len(app.scene.elements) == 2
+    assert app.handle_key(ord("t")) is True
+
+    frame = app.render_frame()
+    assert frame.shape == (300, 400, 3) and frame.dtype == np.uint8
+    assert app.handle_key(ord("q")) is False
 
 
 def test_scene_module_has_no_legacy_imports() -> None:
