@@ -1,7 +1,7 @@
 """
 test_tracking.py - Unit & Regression Tests for Dev 1 (`src/tracking/`).
 
-Covers Tickets [T03] & [T04]:
+Covers Tickets [T03], [T04] & [T05]:
 - `Hand3DPose` compliance with `HandPoseProtocol`, defensive copying, NaN/Inf/collinear/overflow guards
 - Orthonormal 3D basis (`basis_x`, `basis_y`, `basis_z`) & gimbal-lock-safe Euler angles
 - Simulated pose generator (`generate_simulated_hand_pose`)
@@ -9,7 +9,10 @@ Covers Tickets [T03] & [T04]:
   None-safe Category handling, owned vs. injected `close()`, and `RawHandDetection -> Hand3DPose` flow
 - `KalmanLandmarkEstimator` vectorized 21-landmark Predict/Correct, RMSE reduction, outlier gating,
   short-term coasting (1-5 -> LOST on 6), PSD covariance symmetry, defensive copies, and < 0.5 ms latency
-- True runtime lazy-import decoupling (no MediaPipe/CV2/Matplotlib when importing kinematics/kalman)
+- `TrackingPipeline` compliance with `TrackingPipelineProtocol`, live `KALMAN`/`ONE_EURO`/`RAW`
+  switching, 3D rotation-invariant Schmitt hysteresis (draw + thumb/middle eraser + gesture lock),
+  `LOST -> PINCH_STOP`, GoodNotes stillness dwell timer, and overflow/timing guards
+- True runtime lazy-import decoupling (no MediaPipe/CV2/Matplotlib when importing pure-NumPy modules)
 - Python 3.9+ `typing.get_type_hints()` compatibility and zero `src.legacy_*` imports
 """
 
@@ -22,7 +25,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, List, Optional, get_type_hints
+from typing import Any, List, Optional, Tuple, get_type_hints
 
 import numpy as np
 import pytest
@@ -30,15 +33,19 @@ import pytest
 from src.contracts import (
     HAND_CONNECTIONS,
     HandPoseProtocol,
+    HandTrackingFrame,
     INDEX_MCP,
     INDEX_TIP,
     MIDDLE_MCP,
     MIDDLE_TIP,
     PINKY_MCP,
+    PinchState,
     RING_DIP,
     RING_MCP,
     RING_PIP,
     THUMB_TIP,
+    TrackerMode,
+    TrackingPipelineProtocol,
     TrackingStatus,
     WRIST,
 )
@@ -49,6 +56,8 @@ from src.tracking import (
     KalmanLandmarkEstimator,
     RawHandDetection,
     RawHandDetector,
+    TrackingPipeline,
+    TrackingPipelineConfig,
     generate_simulated_hand_pose,
 )
 from src.tracking.kinematics import _rotation_matrix_xyz
@@ -1254,6 +1263,874 @@ def test_raw_detector_kalman_kinematics_end_to_end() -> None:
 
 
 # ---------------------------------------------------------------------------
+# [T05] TrackingPipeline, Live Mode Switcher, 3D Pinch Hysteresis & Dwell Tests
+# ---------------------------------------------------------------------------
+
+class _SequenceFakeDetector:
+    """Lightweight test double returning queued detections without MediaPipe."""
+
+    def __init__(self, detections: List[Optional[RawHandDetection]]) -> None:
+        self._detections = list(detections)
+        self.calls: int = 0
+        self.closed: bool = False
+
+    def detect_primary(
+        self,
+        frame_bgr: np.ndarray,
+        timestamp: Optional[float] = None,
+    ) -> Optional[RawHandDetection]:
+        self.calls += 1
+        if not self._detections:
+            return None
+        return self._detections.pop(0)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_detection(
+    *,
+    cursor_xy: Tuple[float, float] = (500.0, 350.0),
+    index_dist_m: float = 0.060,
+    middle_dist_m: float = 0.070,
+    palm_scale_m: float = 0.090,
+    rotation_matrix: Optional[np.ndarray] = None,
+    width: int = 1280,
+    height: int = 720,
+    handedness: str = "Right",
+    confidence: float = 0.95,
+    middle_cursor_offset_px: Tuple[float, float] = (40.0, -30.0),
+) -> RawHandDetection:
+    """Build a realistic synthetic `RawHandDetection` with controllable 3D tip gaps."""
+    world = np.zeros((21, 3), dtype=np.float64)
+    world[WRIST] = [0.0, 0.0, 0.0]
+    world[MIDDLE_MCP] = [0.0, palm_scale_m, 0.0]
+    world[INDEX_MCP] = [-0.40 * palm_scale_m, 0.88 * palm_scale_m, 0.0]
+    world[PINKY_MCP] = [0.40 * palm_scale_m, 0.78 * palm_scale_m, 0.0]
+
+    # Place thumb tip at fixed anchor and position index/middle tips along orthogonal axes
+    thumb_3d = np.array([-0.02, palm_scale_m + 0.03, 0.0], dtype=np.float64)
+    world[THUMB_TIP] = thumb_3d
+    world[INDEX_TIP] = thumb_3d + np.array([index_dist_m, 0.0, 0.0], dtype=np.float64)
+    world[MIDDLE_TIP] = thumb_3d + np.array([0.0, middle_dist_m, 0.0], dtype=np.float64)
+
+    if rotation_matrix is not None:
+        world = world @ rotation_matrix.T
+
+    cx, cy = cursor_xy
+    px = np.tile([cx, cy + 80.0], (21, 1)).astype(np.float64)
+    # Thumb & Index midpoint == (cx, cy)
+    px[THUMB_TIP] = [cx - 4.0, cy]
+    px[INDEX_TIP] = [cx + 4.0, cy]
+    # Thumb & Middle midpoint == (cx + ox/2, cy + oy/2)
+    px[MIDDLE_TIP] = [cx + 4.0 + middle_cursor_offset_px[0], cy + middle_cursor_offset_px[1]]
+
+    norm_2d = np.zeros((21, 3), dtype=np.float64)
+    norm_2d[:, 0] = px[:, 0] / float(width)
+    norm_2d[:, 1] = px[:, 1] / float(height)
+    norm_2d[:, 2] = -0.02
+
+    return RawHandDetection(
+        handedness=handedness,
+        confidence=confidence,
+        landmarks_2d=norm_2d,
+        landmarks_pixel=px,
+        world_landmarks_3d=world,
+        timestamp_ms=1,
+    )
+
+
+def test_pipeline_conforms_to_protocol_and_config_validation() -> None:
+    """`TrackingPipeline` must satisfy `TrackingPipelineProtocol` and validate configs strictly."""
+    fake_det = _SequenceFakeDetector([])
+    pipeline = TrackingPipeline(detector=fake_det)
+    assert isinstance(pipeline, TrackingPipelineProtocol)
+    assert pipeline.mode == TrackerMode.KALMAN
+
+    # Context manager & close() must NOT close an externally injected detector
+    with pipeline as ctx:
+        assert ctx is pipeline
+    assert fake_det.closed is False
+
+    # Use-after-close raises RuntimeError
+    blank = np.zeros((480, 640, 3), dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="close"):
+        pipeline.process(blank, 1.0)
+    with pytest.raises(RuntimeError, match="close"):
+        pipeline.process_detection(None, (480, 640), 1.0)
+    with pytest.raises(RuntimeError, match="close"):
+        pipeline.set_mode(TrackerMode.RAW)
+
+    # Config accepts Path for model_path (Union[str, Path])
+    cfg_path = TrackingPipelineConfig(model_path=Path("models/hand_landmarker.task"))
+    assert isinstance(cfg_path.model_path, Path)
+
+    # Fallback detector exposing only detect() (no detect_primary())
+    class _DetectOnlyMock:
+        def __init__(self, det: RawHandDetection) -> None:
+            self._det = det
+            self.calls = 0
+
+        def detect(
+            self, frame_bgr: np.ndarray, timestamp: Optional[float] = None
+        ) -> List[RawHandDetection]:
+            self.calls += 1
+            return [self._det]
+
+    detect_only = _DetectOnlyMock(_make_detection(index_dist_m=0.020))
+    pipe_do = TrackingPipeline(mode=TrackerMode.RAW, detector=detect_only)
+    out_do = pipe_do.process(blank, 1.0)
+    assert detect_only.calls == 1
+    assert out_do.pinch_state == PinchState.PINCH_START
+
+    # Default detector=None lazy-constructs RawHandDetector and close() closes owned detector
+    model_file = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
+    if model_file.is_file():
+        owned_pipe = TrackingPipeline(model_path=model_file)
+        assert isinstance(owned_pipe, TrackingPipelineProtocol)
+        inner_detector = owned_pipe._detector
+        assert isinstance(inner_detector, RawHandDetector)
+        assert inner_detector._closed is False
+        out_real = owned_pipe.process(blank, 0.0)
+        assert out_real.tracking_status == TrackingStatus.LOST
+        owned_pipe.close()
+        assert inner_detector._closed is True
+        assert owned_pipe._detector is None
+
+    # Config validation checks
+    with pytest.raises(TypeError):
+        TrackingPipelineConfig(tracker_mode="KALMAN")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        TrackingPipelineConfig(kalman_config="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(pinch_enter_distance_m=0.045, pinch_exit_distance_m=0.042)
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(pinch_enter_ratio=0.45, pinch_exit_ratio=0.42)
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(dwell_radius_px=0.0)
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(dwell_radius_px=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(one_euro_2d_beta=float("nan"))
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(min_detection_confidence=1.5)
+    with pytest.raises(ValueError):
+        TrackingPipelineConfig(model_path="   ")
+    with pytest.raises(TypeError):
+        TrackingPipeline(config="bad", detector=fake_det)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        TrackingPipeline(mode="RAW", detector=fake_det)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        TrackingPipeline(detector=fake_det).set_mode("RAW")  # type: ignore[arg-type]
+
+
+def test_pipeline_live_mode_switching_kalman_one_euro_raw_no_spikes() -> None:
+    """Live switching KALMAN <-> ONE_EURO <-> RAW must work cleanly with zero position spikes."""
+    width, height = 1280, 720
+    dt = 1.0 / 60.0
+    frame_bgr = np.zeros((height, width, 3), dtype=np.uint8)
+
+    # Build smooth trajectory with slight noise (30 frames)
+    rng = np.random.default_rng(7)
+    dets = []
+    true_xs = []
+    for k in range(36):
+        x = 250.0 + 10.0 * k
+        true_xs.append(x)
+        noisy_x = x + float(rng.normal(0.0, 1.5))
+        dets.append(_make_detection(cursor_xy=(noisy_x, 360.0), index_dist_m=0.020))
+
+    fake_det = _SequenceFakeDetector(dets)
+    pipeline = TrackingPipeline(detector=fake_det)
+
+    # Phase 1: KALMAN (frames 0..11)
+    kalman_frames = [pipeline.process(frame_bgr, k * dt) for k in range(12)]
+    assert all(f.tracker_mode == TrackerMode.KALMAN for f in kalman_frames)
+    assert all(f.tracking_status == TrackingStatus.MEASURED for f in kalman_frames)
+    assert all(f.predicted_cursor_xy is not None for f in kalman_frames)
+    assert all(f.measured_cursor_xy is not None for f in kalman_frames)
+    assert kalman_frames[0].pinch_state == PinchState.PINCH_START
+    assert kalman_frames[-1].pinch_state == PinchState.PINCHING
+    # After motion builds up, Kalman prior differs from noisy raw measurement
+    assert kalman_frames[-1].predicted_cursor_xy != kalman_frames[-1].measured_cursor_xy
+
+    # Same-mode call is a no-op (does not disturb state)
+    pipeline.set_mode(TrackerMode.KALMAN)
+    assert pipeline.mode == TrackerMode.KALMAN
+
+    # Phase 2: Switch live -> ONE_EURO (frames 12..23)
+    pipeline.set_mode(TrackerMode.ONE_EURO)
+    assert pipeline.mode == TrackerMode.ONE_EURO
+    oe_frames = [pipeline.process(frame_bgr, k * dt) for k in range(12, 24)]
+    assert all(f.tracker_mode == TrackerMode.ONE_EURO for f in oe_frames)
+    assert all(f.measured_cursor_xy is not None for f in oe_frames)
+    assert all(f.predicted_cursor_xy is None for f in oe_frames)
+    # First frame after mode switch initializes cleanly at raw detection (zero jump/spike!)
+    assert oe_frames[0].cursor_xy == oe_frames[0].measured_cursor_xy
+    # Stroke stays continuous across live switch (no spurious PINCH_STOP/START)
+    assert all(f.pinch_state == PinchState.PINCHING for f in oe_frames)
+
+    # Phase 3: Switch live -> RAW (frames 24..31)
+    pipeline.set_mode(TrackerMode.RAW)
+    raw_frames = [pipeline.process(frame_bgr, k * dt) for k in range(24, 32)]
+    assert all(f.tracker_mode == TrackerMode.RAW for f in raw_frames)
+    assert all(f.cursor_xy == f.measured_cursor_xy for f in raw_frames)
+    assert all(f.predicted_cursor_xy is None for f in raw_frames)
+    assert all(f.pinch_state == PinchState.PINCHING for f in raw_frames)
+
+    # Phase 4: Switch live -> KALMAN again (frames 32..35)
+    pipeline.set_mode(TrackerMode.KALMAN)
+    back_frames = [pipeline.process(frame_bgr, k * dt) for k in range(32, 36)]
+    assert back_frames[0].cursor_xy == back_frames[0].measured_cursor_xy
+    assert back_frames[-1].predicted_cursor_xy is not None
+    assert all(f.pinch_state == PinchState.PINCHING for f in back_frames)
+
+    # Verify ONE_EURO reduces stationary jitter compared to RAW (single-stage filter)
+    pipe_oe = TrackingPipeline(mode=TrackerMode.ONE_EURO, detector=_SequenceFakeDetector([]))
+    pipe_raw = TrackingPipeline(mode=TrackerMode.RAW, detector=_SequenceFakeDetector([]))
+    oe_xs, raw_xs = [], []
+    for k in range(40):
+        jitter = 4.0 * (1.0 if k % 2 == 0 else -1.0)
+        det = _make_detection(cursor_xy=(600.0 + jitter, 360.0), index_dist_m=0.060)
+        f_oe = pipe_oe.process_detection(det, (height, width), k * dt)
+        f_raw = pipe_raw.process_detection(det, (height, width), k * dt)
+        if k >= 10:
+            assert f_oe.cursor_xy is not None and f_raw.cursor_xy is not None
+            oe_xs.append(f_oe.cursor_xy[0])
+            raw_xs.append(f_raw.cursor_xy[0])
+    assert float(np.std(oe_xs)) < float(np.std(raw_xs)) * 0.6
+
+    # ONE_EURO resets cleanly on LOST so distant re-entry has zero lag tail
+    pipe_oe.process_detection(None, (height, width), 10.0)
+    re_det = _make_detection(cursor_xy=(100.0, 100.0), index_dist_m=0.060)
+    f_re = pipe_oe.process_detection(re_det, (height, width), 10.1)
+    assert f_re.cursor_xy == (100.0, 100.0)
+
+    # Duplicate timestamp in ONE_EURO must not spike derivative / disable smoothing
+    f_dup_oe = pipe_oe.process_detection(
+        _make_detection(cursor_xy=(106.0, 100.0), index_dist_m=0.060), (height, width), 10.1
+    )
+    assert f_dup_oe.cursor_xy is not None
+    assert 100.0 < f_dup_oe.cursor_xy[0] < 105.0
+
+    # Switching from KALMAN COASTING (while pinched) to ONE_EURO with missing frame emits PINCH_STOP
+    pipe_sw = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    assert (
+        pipe_sw.process_detection(_make_detection(index_dist_m=0.018), (height, width), 0.0).pinch_state
+        == PinchState.PINCH_START
+    )
+    assert (
+        pipe_sw.process_detection(None, (height, width), dt).tracking_status
+        == TrackingStatus.COASTING
+    )
+    pipe_sw.set_mode(TrackerMode.ONE_EURO)
+    sw_lost = pipe_sw.process_detection(None, (height, width), 2 * dt)
+    assert sw_lost.tracking_status == TrackingStatus.LOST
+    assert sw_lost.pinch_state == PinchState.PINCH_STOP
+
+
+def test_pipeline_3d_pinch_rotation_invariance_arbitrary_pitch_yaw_roll() -> None:
+    """3D pinch distance, ratio, progress, and state must be 100% invariant under 3D rotations."""
+    rotations = [
+        np.eye(3, dtype=np.float64),
+        _rotation_matrix_xyz(math.radians(45.0), math.radians(60.0), math.radians(90.0)),
+        _rotation_matrix_xyz(0.0, math.radians(90.0), 0.0),       # True 90-deg edge-on sideways hand
+        _rotation_matrix_xyz(math.radians(-70.0), math.radians(135.0), math.radians(-40.0)),
+    ]
+
+    # Single-frame invariance across all 3 modes
+    for mode in (TrackerMode.KALMAN, TrackerMode.ONE_EURO, TrackerMode.RAW):
+        base_metrics = None
+        for R in rotations:
+            pipe = TrackingPipeline(mode=mode, detector=_SequenceFakeDetector([]))
+            det = _make_detection(
+                index_dist_m=0.022,
+                middle_dist_m=0.075,
+                palm_scale_m=0.090,
+                rotation_matrix=R,
+            )
+            out = pipe.process_detection(det, (720, 1280), 1.0)
+            assert isinstance(out, HandTrackingFrame)
+            assert out.pinch_state == PinchState.PINCH_START
+            assert out.is_eraser_gesture is False
+            assert np.isclose(out.pinch_dist_3d_m, 0.022, atol=1e-6)
+            assert np.isclose(out.pinch_ratio, 0.022 / 0.090, atol=1e-6)
+            assert np.isclose(out.pinch_progress, 1.0, atol=1e-6)
+
+            if base_metrics is None:
+                base_metrics = (out.pinch_dist_3d_m, out.pinch_ratio, out.pinch_progress)
+            else:
+                assert np.isclose(out.pinch_dist_3d_m, base_metrics[0], atol=1e-6)
+                assert np.isclose(out.pinch_ratio, base_metrics[1], atol=1e-6)
+                assert np.isclose(out.pinch_progress, base_metrics[2], atol=1e-6)
+
+    # Multi-frame (10 frames) rotation invariance in KALMAN and RAW across closing/opening gesture
+    dt = 1.0 / 60.0
+    gap_trajectory = [0.065, 0.052, 0.038, 0.028, 0.020, 0.018, 0.024, 0.033, 0.044, 0.058]
+    for mode in (TrackerMode.KALMAN, TrackerMode.RAW):
+        base_seq = None
+        for R in rotations:
+            pipe = TrackingPipeline(mode=mode, detector=_SequenceFakeDetector([]))
+            seq = []
+            for k, d_m in enumerate(gap_trajectory):
+                out = pipe.process_detection(
+                    _make_detection(
+                        cursor_xy=(400.0 + k * 8.0, 320.0),
+                        index_dist_m=d_m,
+                        middle_dist_m=0.080,
+                        palm_scale_m=0.090,
+                        rotation_matrix=R,
+                    ),
+                    (720, 1280),
+                    k * dt,
+                )
+                seq.append((out.pinch_state, out.pinch_dist_3d_m, out.pinch_ratio, out.pinch_progress))
+            if base_seq is None:
+                base_seq = seq
+            else:
+                for (st_a, d_a, r_a, p_a), (st_b, d_b, r_b, p_b) in zip(base_seq, seq):
+                    assert st_a == st_b
+                    assert np.isclose(d_a, d_b, atol=1e-10)
+                    assert np.isclose(r_a, r_b, atol=1e-10)
+                    assert np.isclose(p_a, p_b, atol=1e-10)
+
+
+def test_pipeline_schmitt_hysteresis_draw_eraser_and_gesture_lock() -> None:
+    """Verify dual-threshold Schmitt hysteresis, small-hand anti-chatter, eraser & mid-stroke lock."""
+    dt = 1.0 / 60.0
+    pipe = TrackingPipeline(mode=TrackerMode.RAW, detector=_SequenceFakeDetector([]))
+
+    # 1. Standard draw hysteresis cycle (palm_scale=0.09 m)
+    seq = [
+        (0.080, PinchState.HOVER),       # Wide open
+        (0.029, PinchState.PINCH_START), # Enter via dist <= 0.030 m (ratio=0.322 > 0.30)
+        (0.034, PinchState.PINCHING),    # Deadband hold (0.030 < 0.034 < 0.0378)
+        (0.039, PinchState.PINCH_STOP),  # Exit via ratio >= 0.42 (0.039/0.09=0.433, dist < 0.042)
+        (0.039, PinchState.HOVER),       # Stays HOVER
+    ]
+    for k, (dist_m, expected_state) in enumerate(seq):
+        out = pipe.process_detection(_make_detection(index_dist_m=dist_m), (720, 1280), k * dt)
+        assert out.pinch_state == expected_state
+        assert out.is_eraser_gesture is False
+
+    # 2. Large hand (palm_scale=0.12 m): Enter via ratio <= 0.30 (dist=0.035 m) & Exit via dist >= 0.042 m
+    pipe.reset()
+    f0 = pipe.process_detection(
+        _make_detection(index_dist_m=0.035, palm_scale_m=0.120), (720, 1280), 1.0
+    )
+    assert f0.pinch_state == PinchState.PINCH_START
+    f1 = pipe.process_detection(
+        _make_detection(index_dist_m=0.040, palm_scale_m=0.120), (720, 1280), 1.0 + dt
+    )
+    assert f1.pinch_state == PinchState.PINCHING
+    f2 = pipe.process_detection(
+        _make_detection(index_dist_m=0.042, palm_scale_m=0.120), (720, 1280), 1.0 + 2 * dt
+    )
+    assert f2.pinch_state == PinchState.PINCH_STOP
+
+    # 3. Small (5.0 cm, 7.0 cm) and huge (14.5 cm) hands must retain >= 6 mm deadband
+    #    with zero chattering on 0.2 mm jitter around exit edge and continuous pinch_progress!
+    extreme_hand_cases = [
+        (0.050, 0.0209, 0.0211, 0.0145),  # 5.0 cm palm: eff_enter=15.0 mm, eff_exit=21.0 mm
+        (0.070, 0.0293, 0.0295, 0.0230),  # 7.0 cm palm: eff_enter=23.4 mm, eff_exit=29.4 mm
+        (0.145, 0.0419, 0.0421, 0.0355),  # 14.5 cm palm: eff_enter=36.0 mm, eff_exit=42.0 mm
+    ]
+    for palm_m, jitter_lo, jitter_hi, enter_m in extreme_hand_cases:
+        pipe.reset()
+        # Oscillating +/- 0.1 mm around the exit boundary must stay HOVER with smooth low progress
+        jitter_outs = [
+            pipe.process_detection(
+                _make_detection(
+                    index_dist_m=jitter_lo if k % 2 == 0 else jitter_hi,
+                    palm_scale_m=palm_m,
+                ),
+                (720, 1280),
+                2.0 + k * dt,
+            )
+            for k in range(6)
+        ]
+        assert all(o.pinch_state == PinchState.HOVER for o in jitter_outs)
+        assert all(o.pinch_progress < 0.05 for o in jitter_outs)
+
+        # Entering cleanly at enter_m then holding 2 mm wider stays PINCHING (true deadband!)
+        e_in = pipe.process_detection(
+            _make_detection(index_dist_m=enter_m, palm_scale_m=palm_m), (720, 1280), 3.0
+        )
+        assert e_in.pinch_state == PinchState.PINCH_START
+        assert np.isclose(e_in.pinch_progress, 1.0)
+        e_mid = pipe.process_detection(
+            _make_detection(index_dist_m=enter_m + 0.003, palm_scale_m=palm_m),
+            (720, 1280),
+            3.0 + dt,
+        )
+        assert e_mid.pinch_state == PinchState.PINCHING
+        assert 0.2 < e_mid.pinch_progress < 0.8
+        e_out = pipe.process_detection(
+            _make_detection(index_dist_m=jitter_hi, palm_scale_m=palm_m),
+            (720, 1280),
+            3.0 + 2 * dt,
+        )
+        assert e_out.pinch_state == PinchState.PINCH_STOP
+        assert e_out.pinch_progress == 0.0
+
+    # 4. Mid-stroke gesture lock: Draw pinch must NOT flip to Eraser when middle drifts closer
+    pipe.reset()
+    d_start = pipe.process_detection(
+        _make_detection(cursor_xy=(400.0, 300.0), index_dist_m=0.020, middle_dist_m=0.060),
+        (720, 1280),
+        3.0,
+    )
+    assert d_start.pinch_state == PinchState.PINCH_START
+    assert d_start.is_eraser_gesture is False
+    assert d_start.cursor_xy == (400.0, 300.0)
+
+    d_mid = pipe.process_detection(
+        _make_detection(cursor_xy=(405.0, 300.0), index_dist_m=0.025, middle_dist_m=0.012),
+        (720, 1280),
+        3.0 + dt,
+    )
+    assert d_mid.pinch_state == PinchState.PINCHING
+    assert d_mid.is_eraser_gesture is False
+    assert d_mid.cursor_xy == (405.0, 300.0)  # Still locked to thumb-index midpoint
+
+    # 5. Thumb + Middle instant eraser gesture (in KALMAN mode to verify predicted/measured sync)
+    pipe_k = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    e0 = pipe_k.process_detection(
+        _make_detection(
+            cursor_xy=(500.0, 300.0),
+            index_dist_m=0.040,
+            middle_dist_m=0.018,
+            middle_cursor_offset_px=(60.0, -40.0),
+        ),
+        (720, 1280),
+        0.0,
+    )
+    assert e0.tracking_status == TrackingStatus.MEASURED
+    assert e0.pinch_state == PinchState.PINCH_START
+    assert e0.is_eraser_gesture is True
+    # Thumb=(496, 300), Middle=(564, 260) -> midpoint=(530, 280)
+    assert e0.cursor_xy == (530.0, 280.0)
+    assert e0.measured_cursor_xy == (530.0, 280.0)
+    assert e0.predicted_cursor_xy == (530.0, 280.0)
+
+    # Hysteresis holds eraser across deadband even if index drifts close (below enter threshold)
+    e1 = pipe_k.process_detection(
+        _make_detection(
+            cursor_xy=(500.0, 300.0),
+            index_dist_m=0.020,
+            middle_dist_m=0.033,
+            middle_cursor_offset_px=(60.0, -40.0),
+        ),
+        (720, 1280),
+        dt,
+    )
+    assert e1.tracking_status == TrackingStatus.MEASURED
+    assert e1.pinch_state == PinchState.PINCHING
+    assert e1.is_eraser_gesture is True
+
+    # Release middle finger -> MEASURED + PINCH_STOP and is_eraser_gesture becomes False
+    e2 = pipe_k.process_detection(
+        _make_detection(
+            cursor_xy=(500.0, 300.0),
+            index_dist_m=0.025,
+            middle_dist_m=0.055,
+            middle_cursor_offset_px=(60.0, -40.0),
+        ),
+        (720, 1280),
+        2 * dt,
+    )
+    assert e2.tracking_status == TrackingStatus.MEASURED
+    assert e2.pinch_state == PinchState.PINCH_STOP
+    assert e2.is_eraser_gesture is False
+
+
+def test_pipeline_lost_while_pinched_emits_pinch_stop_and_coasting_continuity() -> None:
+    """Coasting maintains pinch for 1-5 frames; LOST while pinched emits one-shot PINCH_STOP."""
+    dt = 1.0 / 60.0
+    pipe = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+
+    # Establish steady draw pinch
+    for k in range(5):
+        out = pipe.process_detection(
+            _make_detection(cursor_xy=(500.0 + k * 2.0, 300.0), index_dist_m=0.018),
+            (720, 1280),
+            k * dt,
+        )
+        assert out.tracking_status == TrackingStatus.MEASURED
+    assert pipe.is_pinched is True
+
+    # Single-frame outlier spike -> GATED, cursor does not jump, stroke stays PINCHING
+    spike_det = _make_detection(cursor_xy=(950.0, 650.0), index_dist_m=0.018)
+    out_gated = pipe.process_detection(spike_det, (720, 1280), 5 * dt)
+    assert out_gated.tracking_status == TrackingStatus.GATED
+    assert out_gated.pinch_state == PinchState.PINCHING
+    assert out_gated.measured_cursor_xy == (950.0, 650.0)
+    assert out_gated.cursor_xy is not None and out_gated.cursor_xy[0] < 540.0
+
+    # Recover 1 measured frame so coast budget resets cleanly
+    pipe.process_detection(
+        _make_detection(cursor_xy=(512.0, 300.0), index_dist_m=0.018),
+        (720, 1280),
+        6 * dt,
+    )
+
+    # 5 missing frames -> COASTING, pinch continues cleanly, measured_cursor_xy is None
+    for c in range(5):
+        out_c = pipe.process_detection(None, (720, 1280), (7 + c) * dt)
+        assert out_c.tracking_status == TrackingStatus.COASTING
+        assert out_c.pinch_state == PinchState.PINCHING
+        assert out_c.pose is not None
+        assert out_c.cursor_xy is not None
+        assert out_c.predicted_cursor_xy == out_c.cursor_xy
+        assert out_c.measured_cursor_xy is None
+
+    # 6th missing frame -> LOST + one-shot PINCH_STOP to close active stroke!
+    out_lost = pipe.process_detection(None, (720, 1280), 12 * dt)
+    assert out_lost.tracking_status == TrackingStatus.LOST
+    assert out_lost.pinch_state == PinchState.PINCH_STOP
+    assert out_lost.pose is None
+    assert out_lost.cursor_xy is None
+    assert out_lost.predicted_cursor_xy is None
+    assert out_lost.measured_cursor_xy is None
+    assert out_lost.dwell_duration_sec == 0.0
+    assert pipe.is_pinched is False
+
+    # 7th missing frame -> LOST + HOVER (never duplicate PINCH_STOP)
+    out_lost2 = pipe.process_detection(None, (720, 1280), 13 * dt)
+    assert out_lost2.tracking_status == TrackingStatus.LOST
+    assert out_lost2.pinch_state == PinchState.HOVER
+
+    # Verify ONE_EURO and RAW emit PINCH_STOP immediately on first missing frame
+    for mode in (TrackerMode.ONE_EURO, TrackerMode.RAW):
+        p = TrackingPipeline(mode=mode, detector=_SequenceFakeDetector([]))
+        assert (
+            p.process_detection(_make_detection(index_dist_m=0.018), (720, 1280), 0.0).pinch_state
+            == PinchState.PINCH_START
+        )
+        lost_f = p.process_detection(None, (720, 1280), dt)
+        assert lost_f.tracking_status == TrackingStatus.LOST
+        assert lost_f.pinch_state == PinchState.PINCH_STOP
+        assert p.process_detection(None, (720, 1280), 2 * dt).pinch_state == PinchState.HOVER
+
+    # Regression A1: Phantom PINCH_START prevention during COASTING & GATED
+    # Hovering fingers closing rapidly (0.056 -> 0.044 -> 0.032 m) then vanishing must NOT
+    # trigger PINCH_START even when Kalman extrapolates dist_3d < 0.030 m!
+    p_no_phantom = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    t_p = 0.0
+    for d_m in (0.056, 0.044, 0.032):
+        f_h = p_no_phantom.process_detection(_make_detection(index_dist_m=d_m), (720, 1280), t_p)
+        assert f_h.pinch_state == PinchState.HOVER
+        t_p += dt
+    extrapolated_below_enter = False
+    for _ in range(5):
+        f_c = p_no_phantom.process_detection(None, (720, 1280), t_p)
+        t_p += dt
+        assert f_c.tracking_status == TrackingStatus.COASTING
+        assert f_c.pinch_state == PinchState.HOVER
+        if f_c.pinch_dist_3d_m <= 0.030:
+            extrapolated_below_enter = True
+    assert extrapolated_below_enter, "Expected Kalman coast velocity to extrapolate below enter threshold"
+    f_l = p_no_phantom.process_detection(None, (720, 1280), t_p)
+    assert f_l.tracking_status == TrackingStatus.LOST
+    assert f_l.pinch_state == PinchState.HOVER
+
+    # Same check on a GATED frame while hovering with closing velocity
+    p_gated_hover = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    for k, d_m in enumerate((0.056, 0.044, 0.032)):
+        assert (
+            p_gated_hover.process_detection(_make_detection(index_dist_m=d_m), (720, 1280), k * dt).pinch_state
+            == PinchState.HOVER
+        )
+    f_gh = p_gated_hover.process_detection(
+        _make_detection(cursor_xy=(950.0, 650.0), index_dist_m=0.015), (720, 1280), 3 * dt
+    )
+    assert f_gh.tracking_status == TrackingStatus.GATED
+    assert f_gh.pinch_state == PinchState.HOVER
+
+    # Regression A2: Premature PINCH_STOP prevention during COASTING
+    # Pinched fingers slightly opening (0.020 -> 0.026 -> 0.031 m) then occluded must remain
+    # PINCHING across all 5 COASTING frames even when Kalman extrapolates dist_3d >= 0.0378 m,
+    # and emit PINCH_STOP only on frame 6 LOST.
+    p_no_premature = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    t_s = 0.0
+    for idx_k, d_m in enumerate((0.020, 0.026, 0.031)):
+        f_in = p_no_premature.process_detection(_make_detection(index_dist_m=d_m), (720, 1280), t_s)
+        expected = PinchState.PINCH_START if idx_k == 0 else PinchState.PINCHING
+        assert f_in.pinch_state == expected
+        t_s += dt
+    extrapolated_above_exit = False
+    for _ in range(5):
+        f_c = p_no_premature.process_detection(None, (720, 1280), t_s)
+        t_s += dt
+        assert f_c.tracking_status == TrackingStatus.COASTING
+        assert f_c.pinch_state == PinchState.PINCHING
+        if f_c.pinch_dist_3d_m >= 0.0378:
+            extrapolated_above_exit = True
+    assert extrapolated_above_exit, "Expected Kalman coast velocity to extrapolate above exit threshold"
+    f_l2 = p_no_premature.process_detection(None, (720, 1280), t_s)
+    assert f_l2.tracking_status == TrackingStatus.LOST
+    assert f_l2.pinch_state == PinchState.PINCH_STOP
+
+
+def test_pipeline_goodnotes_dwell_timer_accumulation_and_reset() -> None:
+    """Dwell timer accumulates while still (<= 10 px), resets on > 10 px move, release, or eraser."""
+    pipe = TrackingPipeline(mode=TrackerMode.RAW, detector=_SequenceFakeDetector([]))
+
+    # PINCH_START establishes anchor with dwell == 0.0
+    f0 = pipe.process_detection(
+        _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018), (720, 1280), 0.0
+    )
+    assert f0.pinch_state == PinchState.PINCH_START
+    assert f0.dwell_duration_sec == 0.0
+
+    # Stay within <= 10.0 px (including exact 10.0 px boundary) for 6 * 0.1 s = 0.6 s
+    offsets = [(3.0, 4.0), (-6.0, 8.0), (10.0, 0.0), (0.0, -9.5), (5.0, 5.0), (0.0, 0.0)]
+    for i, (dx, dy) in enumerate(offsets, start=1):
+        fi = pipe.process_detection(
+            _make_detection(cursor_xy=(500.0 + dx, 300.0 + dy), index_dist_m=0.018),
+            (720, 1280),
+            i * 0.1,
+        )
+        assert fi.pinch_state == PinchState.PINCHING
+        assert np.isclose(fi.dwell_duration_sec, i * 0.1, atol=1e-9)
+
+    # Duplicate / backwards timestamps add 0.0 dwell (no phantom accumulation or subtraction)
+    f_dup = pipe.process_detection(
+        _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018), (720, 1280), 0.6
+    )
+    assert np.isclose(f_dup.dwell_duration_sec, 0.6, atol=1e-9)
+    f_back = pipe.process_detection(
+        _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018), (720, 1280), 0.4
+    )
+    assert np.isclose(f_back.dwell_duration_sec, 0.6, atol=1e-9)
+
+    # Exceeding 10.0 px (10.1 px from anchor (500, 300)) immediately resets anchor & dwell to 0.0
+    f_move = pipe.process_detection(
+        _make_detection(cursor_xy=(510.1, 300.0), index_dist_m=0.018), (720, 1280), 0.7
+    )
+    assert f_move.pinch_state == PinchState.PINCHING
+    assert f_move.dwell_duration_sec == 0.0
+
+    # Holding still at new anchor (510.1, 300.0) resumes fresh accumulation
+    f_still = pipe.process_detection(
+        _make_detection(cursor_xy=(512.0, 301.0), index_dist_m=0.018), (720, 1280), 0.78
+    )
+    assert np.isclose(f_still.dwell_duration_sec, 0.08, atol=1e-9)
+
+    # Huge stall gap (+5.0 s) is capped by max_dwell_dt (0.1 s), preventing false snap
+    f_cap = pipe.process_detection(
+        _make_detection(cursor_xy=(512.0, 301.0), index_dist_m=0.018), (720, 1280), 5.78
+    )
+    assert np.isclose(f_cap.dwell_duration_sec, 0.18, atol=1e-9)
+
+    # Releasing pinch resets dwell immediately to 0.0
+    f_stop = pipe.process_detection(
+        _make_detection(cursor_xy=(512.0, 301.0), index_dist_m=0.060), (720, 1280), 5.88
+    )
+    assert f_stop.pinch_state == PinchState.PINCH_STOP
+    assert f_stop.dwell_duration_sec == 0.0
+
+    # Eraser gesture must NEVER accumulate dwell even when held completely still
+    pipe.reset()
+    for i in range(8):
+        fe = pipe.process_detection(
+            _make_detection(cursor_xy=(400.0, 400.0), index_dist_m=0.070, middle_dist_m=0.016),
+            (720, 1280),
+            i * 0.1,
+        )
+        assert fe.is_eraser_gesture is True
+        assert fe.dwell_duration_sec == 0.0
+
+    # COASTING and GATED must FREEZE dwell (never accumulate phantom dwell past 0.55 s!)
+    dt = 1.0 / 30.0
+    pipe_k = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    t = 0.0
+    # 1 PINCH_START + 13 MEASURED frames -> dwell = 13/30 ~= 0.4333 s (< 0.55 s)
+    for _ in range(14):
+        out_m = pipe_k.process_detection(
+            _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018), (720, 1280), t
+        )
+        t += dt
+    dwell_before = out_m.dwell_duration_sec
+    assert np.isclose(dwell_before, 13.0 * dt, atol=1e-9)
+
+    # 1-frame GATED spike freezes dwell at exact dwell_before
+    out_g = pipe_k.process_detection(
+        _make_detection(cursor_xy=(950.0, 650.0), index_dist_m=0.018), (720, 1280), t
+    )
+    t += dt
+    assert out_g.tracking_status == TrackingStatus.GATED
+    assert np.isclose(out_g.dwell_duration_sec, dwell_before, atol=1e-9)
+
+    # Recover 1 MEASURED frame so coast budget resets, then pull hand away for 5 COASTING frames
+    out_rec = pipe_k.process_detection(
+        _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018), (720, 1280), t
+    )
+    t += dt
+    dwell_pre_coast = out_rec.dwell_duration_sec
+    assert np.isclose(dwell_pre_coast, 14.0 * dt, atol=1e-9)
+    for _ in range(5):
+        out_c = pipe_k.process_detection(None, (720, 1280), t)
+        t += dt
+        assert out_c.tracking_status == TrackingStatus.COASTING
+        assert np.isclose(out_c.dwell_duration_sec, dwell_pre_coast, atol=1e-9)
+        assert out_c.dwell_duration_sec < 0.55
+
+    # 6th missing frame -> LOST resets dwell to 0.0 and emits PINCH_STOP
+    out_l = pipe_k.process_detection(None, (720, 1280), t)
+    assert out_l.tracking_status == TrackingStatus.LOST
+    assert out_l.pinch_state == PinchState.PINCH_STOP
+    assert out_l.dwell_duration_sec == 0.0
+
+
+def test_pipeline_validation_overflow_guards_and_raw_detector_integration() -> None:
+    """Verify input validation atomicity, 1e308 overflow safety in all modes, and RawHandDetector flow."""
+    pipe = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    valid_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    # Invalid inputs raise ValueError cleanly
+    with pytest.raises(ValueError, match="timestamp"):
+        pipe.process(valid_frame, float("nan"))
+    with pytest.raises(ValueError, match="timestamp"):
+        pipe.process(valid_frame, True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="frame_bgr"):
+        pipe.process(np.zeros((480, 640), dtype=np.uint8), 1.0)
+    with pytest.raises(ValueError, match="uint8"):
+        pipe.process(np.zeros((480, 640, 3), dtype=np.float32), 1.0)
+    with pytest.raises(ValueError, match="frame_shape"):
+        pipe.process_detection(None, (True, 640), 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="frame_shape"):
+        pipe.process_detection(None, (0, 640), 1.0)
+
+    # Empty (0, 0, 3) uint8 frame safely produces LOST without ZeroDivisionError
+    empty_out = pipe.process(np.zeros((0, 0, 3), dtype=np.uint8), 1.0)
+    assert empty_out.tracking_status == TrackingStatus.LOST
+
+    # Error atomicity of process_detection(): bad detection must not mutate timestamp/state/dwell
+    pipe_atom = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    good_det = _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.018)
+    assert pipe_atom.process_detection(good_det, (720, 1280), 1.0).pinch_state == PinchState.PINCH_START
+    f_good1 = pipe_atom.process_detection(good_det, (720, 1280), 1.05)
+    assert np.isclose(f_good1.dwell_duration_sec, 0.05, atol=1e-9)
+    saved_prev_ts = pipe_atom._prev_timestamp
+
+    bad_px = good_det.landmarks_pixel.copy()
+    bad_px[0, 0] = float("nan")
+    bad_dets = [
+        SimpleNamespace(
+            handedness="Right",
+            confidence=0.9,
+            landmarks_2d=good_det.landmarks_2d,
+            landmarks_pixel=bad_px,
+            world_landmarks_3d=good_det.world_landmarks_3d,
+        ),
+        SimpleNamespace(
+            handedness="Right",
+            confidence=0.9,
+            landmarks_2d=good_det.landmarks_2d,
+            landmarks_pixel=np.zeros((20, 2)),
+            world_landmarks_3d=good_det.world_landmarks_3d,
+        ),
+        SimpleNamespace(
+            handedness="Right",
+            confidence=float("nan"),
+            landmarks_2d=good_det.landmarks_2d,
+            landmarks_pixel=good_det.landmarks_pixel,
+            world_landmarks_3d=good_det.world_landmarks_3d,
+        ),
+        SimpleNamespace(
+            handedness="Right",
+            confidence=True,
+            landmarks_2d=good_det.landmarks_2d,
+            landmarks_pixel=good_det.landmarks_pixel,
+            world_landmarks_3d=good_det.world_landmarks_3d,
+        ),
+    ]
+    for bad_d in bad_dets:
+        with pytest.raises(ValueError):
+            pipe_atom.process_detection(bad_d, (720, 1280), 9.9)
+    assert pipe_atom._prev_timestamp == saved_prev_ts
+    assert pipe_atom.is_pinched is True
+    f_good2 = pipe_atom.process_detection(good_det, (720, 1280), 1.10)
+    assert np.isclose(f_good2.dwell_duration_sec, 0.10, atol=1e-9)
+
+    # None / blank handedness falls back cleanly to "Right" (never stringified "None")
+    none_hand_det = SimpleNamespace(
+        handedness=None,
+        confidence=0.9,
+        landmarks_2d=good_det.landmarks_2d,
+        landmarks_pixel=good_det.landmarks_pixel,
+        world_landmarks_3d=good_det.world_landmarks_3d,
+    )
+    out_nh = pipe_atom.process_detection(none_hand_det, (720, 1280), 1.15)
+    assert out_nh.pose is not None and out_nh.pose.handedness == "Right"
+
+    # Duplicate timestamp in KALMAN mode uses default_dt (no 1/0.001 velocity impulse)
+    pipe_dup = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
+    for k in range(10):
+        pipe_dup.process_detection(
+            _make_detection(cursor_xy=(500.0, 300.0), index_dist_m=0.060),
+            (720, 1280),
+            k * (1.0 / 60.0),
+        )
+    pipe_dup.process_detection(
+        _make_detection(cursor_xy=(503.0, 300.0), index_dist_m=0.060),
+        (720, 1280),
+        9 * (1.0 / 60.0),  # Exact duplicate timestamp
+    )
+    assert abs(float(pipe_dup._kalman.state_2d[INDEX_TIP, 2])) < 100.0
+
+    # Extreme 1e308 coordinates + extreme timestamp jump across ALL 3 modes: zero RuntimeWarning / NaN
+    for mode in (TrackerMode.KALMAN, TrackerMode.ONE_EURO, TrackerMode.RAW):
+        p_ext = TrackingPipeline(mode=mode, detector=_SequenceFakeDetector([]))
+        det_a = _make_detection(cursor_xy=(400.0, 300.0), index_dist_m=0.020)
+        det_a_px = det_a.landmarks_pixel.copy()
+        det_a_px[WRIST] = [1e308, 0.0]
+        det_a_3d = det_a.world_landmarks_3d.copy()
+        det_a_3d[INDEX_TIP] = [1e308, 0.0, 0.0]
+        raw_a = RawHandDetection(
+            "Right", 0.9, det_a.landmarks_2d, det_a_px, det_a_3d, timestamp_ms=1
+        )
+        det_b_px = det_a_px.copy()
+        det_b_px[WRIST] = [-1e308, 0.0]
+        det_b_3d = det_a_3d.copy()
+        det_b_3d[INDEX_TIP] = [-1e308, 0.0, 0.0]
+        raw_b = RawHandDetection(
+            "Right", 0.9, det_a.landmarks_2d, det_b_px, det_b_3d, timestamp_ms=2
+        )
+
+        out_a = p_ext.process_detection(raw_a, (720, 1280), -1e308)
+        out_b = p_ext.process_detection(raw_b, (720, 1280), 1e308)
+        for o in (out_a, out_b):
+            assert math.isfinite(o.pinch_dist_3d_m)
+            assert math.isfinite(o.pinch_ratio)
+            assert 0.0 <= o.pinch_progress <= 1.0
+            assert math.isfinite(o.dwell_duration_sec)
+
+    # Full end-to-end integration: RawHandDetector(fake_mp) -> TrackingPipeline.process()
+    width, height = 640, 480
+    sim0 = generate_simulated_hand_pose(t=0.5, width=width, height=height)
+    sim1 = generate_simulated_hand_pose(t=0.5 + 1.0 / 60.0, width=width, height=height)
+    fake_lm = _RecordingFakeLandmarker(
+        [
+            _make_fake_mp_result(sim0.landmarks_2d, sim0.world_landmarks_3d, "Right", 0.96),
+            _make_fake_mp_result(sim1.landmarks_2d, sim1.world_landmarks_3d, "Right", 0.97),
+        ]
+    )
+    raw_detector = RawHandDetector(landmarker=fake_lm)
+    with TrackingPipeline(detector=raw_detector) as e2e_pipe:
+        f0 = e2e_pipe.process(valid_frame, 1.0)
+        f1 = e2e_pipe.process(valid_frame, 1.0 + 1.0 / 60.0)
+        assert f0.tracking_status == TrackingStatus.MEASURED
+        assert f1.tracking_status == TrackingStatus.MEASURED
+        assert isinstance(f1.pose, HandPoseProtocol)
+        assert f1.cursor_xy is not None
+        assert f1.predicted_cursor_xy is not None
+        assert f1.measured_cursor_xy is not None
+    raw_detector.close()
+
+
+# ---------------------------------------------------------------------------
 # Architectural Boundary & Runtime Decoupling Tests
 # ---------------------------------------------------------------------------
 
@@ -1266,11 +2143,17 @@ def test_python39_compatible_get_type_hints() -> None:
     assert "dt" in get_type_hints(KalmanLandmarkEstimator.predict)
     assert "landmarks_pixel" in get_type_hints(KalmanLandmarkEstimator.correct)
     assert "dt" in get_type_hints(KalmanLandmarkEstimator.update)
+    assert "config" in get_type_hints(TrackingPipeline.__init__)
+    assert "frame_bgr" in get_type_hints(TrackingPipeline.process)
+    assert "detection" in get_type_hints(TrackingPipeline.process_detection)
+    assert "mode" in get_type_hints(TrackingPipeline.set_mode)
+    assert "return" in get_type_hints(TrackingPipeline.reset)
+    assert "return" in get_type_hints(TrackingPipeline.close)
 
 
 def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     """
-    1. Importing `src.tracking.kinematics` or `KalmanLandmarkEstimator` in a fresh
+    1. Importing `Hand3DPose`, `KalmanLandmarkEstimator`, or `TrackingPipeline` in a fresh
        interpreter must NOT load mediapipe, cv2, or matplotlib (PEP 562 lazy loading).
     2. No file in `src/tracking/` may import `src.legacy_*`.
     """
@@ -1279,10 +2162,16 @@ def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     # Runtime subprocess isolation check
     probe = (
         "import sys; "
-        "from src.tracking import Hand3DPose, KalmanLandmarkEstimator, generate_simulated_hand_pose; "
+        "from src.contracts import TrackingPipelineProtocol; "
+        "from src.tracking import ("
+        "    Hand3DPose, KalmanLandmarkEstimator, TrackingPipeline, "
+        "    TrackingPipelineConfig, generate_simulated_hand_pose"
+        "); "
         "pose = generate_simulated_hand_pose(0.5, 640, 480); "
         "est = KalmanLandmarkEstimator(); "
         "out = est.update(pose.landmarks_pixel, pose.world_landmarks_3d, 1/60); "
+        "pipe = TrackingPipeline(detector=object()); "
+        "assert isinstance(pipe, TrackingPipelineProtocol); "
         "forbidden = [m for m in ('mediapipe', 'cv2', 'matplotlib') if m in sys.modules]; "
         "assert not forbidden, f'Heavy modules eagerly loaded: {forbidden}'; "
         "assert pose.ref_scale >= 0.04 and out.landmarks_pixel is not None"
@@ -1301,7 +2190,7 @@ def test_tracking_package_lazy_import_and_zero_legacy_imports() -> None:
     py_files = sorted(tracking_dir.glob("*.py"))
     assert py_files, "Expected Python modules in src/tracking/"
 
-    pure_numpy_files = {"kinematics.py", "kalman_estimator.py"}
+    pure_numpy_files = {"kinematics.py", "kalman_estimator.py", "pipeline.py"}
     for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
