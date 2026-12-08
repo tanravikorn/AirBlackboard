@@ -6,6 +6,8 @@ shutter flash and toast.
 [T17] Air-Toolbar v2: responsive layout, hover-dwell / pinch-tap -> UIAction.
 [T18] HUD & telemetry renderer: skeleton, gimbal, lasso / SelectionBox handles,
 Hold-to-Snap ring, Predict-vs-Measured debug overlay, capture feedback.
+[T20] Pillow colour emoji renderer: OS font detection, LRU bitmap cache,
+roll rotation, border-safe compositing, OpenCV vector fallback.
 
 All timing APIs take an explicit `now` / `timestamp` (seconds) so tests are fully
 deterministic and nothing ever sleeps.
@@ -18,6 +20,7 @@ from datetime import datetime
 import inspect
 import itertools
 import os
+import time
 
 import cv2
 import numpy as np
@@ -44,6 +47,8 @@ from src.contracts import (
     UIAction,
     UIActionType,
 )
+from src.face import PillowEmojiRenderer, find_emoji_font
+import src.face.emoji_renderer as emoji_module
 from src.ui import AirToolbar, HUDOverlay
 import src.ui.hud as hud_module
 import src.ui.toolbar as toolbar_module
@@ -983,3 +988,270 @@ def test_toast_rendered_above_status_bar() -> None:
     changed = _changed(_blank(), frame)
     assert changed[bar_top - 80:bar_top, HW // 2].any()
     assert not changed[: HH // 2].any()
+
+
+# ===========================================================================
+# [T20] Pillow Colour Emoji Renderer
+# ===========================================================================
+
+EMOJIS = ("\U0001F604", "\U0001F62E", "\U0001F609", "\U0001F620", "\U0001F617", "\U0001F642")
+SYSTEM_FONT = find_emoji_font()
+needs_font = pytest.mark.skipif(SYSTEM_FONT is None, reason="no OS colour emoji font installed")
+
+
+def _fallback() -> PillowEmojiRenderer:
+    return PillowEmojiRenderer(font_path="definitely/missing/emoji.ttf")
+
+
+def _is_colourful(bgra: np.ndarray) -> bool:
+    opaque = bgra[..., 3] > 200
+    rgb = bgra[..., :3][opaque].astype(int)
+    return len(rgb) > 0 and float((rgb.max(axis=1) - rgb.min(axis=1)).mean()) > 40
+
+
+# --- Font detection ----------------------------------------------------------
+
+def test_font_candidates_cover_all_platforms() -> None:
+    paths = {p for ps in emoji_module.EMOJI_FONT_CANDIDATES.values() for p in ps}
+    assert "C:/Windows/Fonts/seguiemj.ttf" in paths
+    assert "/System/Library/Fonts/Apple Color Emoji.ttc" in paths
+    assert "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf" in paths
+
+
+def test_find_emoji_font_returns_existing_file_or_none() -> None:
+    assert SYSTEM_FONT is None or os.path.isfile(SYSTEM_FONT)
+
+
+def test_find_emoji_font_with_no_candidates(tmp_path) -> None:
+    assert find_emoji_font([str(tmp_path / "nope.ttf")]) is None
+    real = tmp_path / "emoji.ttf"
+    real.write_bytes(b"x")
+    assert find_emoji_font([str(tmp_path / "nope.ttf"), str(real)]) == str(real)
+
+
+# --- Colour font rendering -------------------------------------------------
+
+@needs_font
+@pytest.mark.parametrize("char", EMOJIS)
+def test_font_renders_crisp_colour_bitmap(char) -> None:
+    r = PillowEmojiRenderer()
+    assert r.uses_font and r.font_path == SYSTEM_FONT
+    bmp = r.get_bitmap(char, 96)
+    assert bmp.dtype == np.uint8 and bmp.shape == (96, 96, 4)
+    assert (bmp[..., 3] > 0).mean() > 0.3
+    assert _is_colourful(bmp)
+
+
+@needs_font
+def test_font_bitmaps_differ_per_emoji() -> None:
+    r = PillowEmojiRenderer()
+    bmps = [r.get_bitmap(c, 64) for c in EMOJIS]
+    for a, b in itertools.combinations(bmps, 2):
+        assert not np.array_equal(a, b)
+
+
+@needs_font
+def test_fixed_strike_bitmap_fonts_render_at_strike_then_resize(monkeypatch) -> None:
+    """Apple Color Emoji / Noto only load at fixed strikes: render there, then resize."""
+    real_truetype = emoji_module.ImageFont.truetype
+    requested = []
+
+    def strike_only(path, size, *args, **kwargs):
+        requested.append(size)
+        if size != 109:  # NotoColorEmoji's only strike
+            raise OSError("invalid pixel size")
+        return real_truetype(path, size, *args, **kwargs)
+
+    monkeypatch.setattr(emoji_module.ImageFont, "truetype", strike_only)
+    r = PillowEmojiRenderer(font_path=SYSTEM_FONT)
+    assert r.uses_font
+    bmp = r.get_bitmap(EMOJIS[0], 40)
+    assert bmp.shape == (40, 40, 4)
+    assert 109 in requested
+    assert _is_colourful(bmp)
+
+
+# --- LRU cache -------------------------------------------------------------
+
+def test_size_bucket_quantisation() -> None:
+    r = _fallback()
+    assert r.size_step == 8
+    assert r.size_bucket(60) == r.size_bucket(62) == 64
+    assert r.size_bucket(1) == 8
+    assert r.size_bucket(10_000) == emoji_module.MAX_EMOJI_PX
+
+
+@pytest.mark.parametrize("make", [_fallback, pytest.param(PillowEmojiRenderer, marks=needs_font)])
+def test_same_bucket_hits_cache(make) -> None:
+    r = make()
+    a = r.get_bitmap(EMOJIS[0], 61)
+    b = r.get_bitmap(EMOJIS[0], 63)
+    assert a is b
+    info = r.cache_info()
+    assert info.misses == 1 and info.hits == 1
+    assert r.get_bitmap(EMOJIS[1], 61) is not a
+
+
+def test_cached_bitmaps_are_read_only() -> None:
+    bmp = _fallback().get_bitmap(EMOJIS[0], 64)
+    with pytest.raises(ValueError):
+        bmp[0, 0, 0] = 1
+
+
+@pytest.mark.parametrize("make", [_fallback, pytest.param(PillowEmojiRenderer, marks=needs_font)])
+def test_cached_render_under_0_3_ms(make) -> None:
+    r = make()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    r.render(frame, EMOJIS[0], (640, 360), 120, roll_deg=12.0)  # warm the cache
+    best = float("inf")
+    for _ in range(5):  # best-of-5 batches filters scheduler noise
+        t0 = time.perf_counter()
+        for i in range(100):
+            r.render(frame, EMOJIS[0], (640 + i % 7, 360), 120 + i % 3, roll_deg=12.0 + i % 3)
+        best = min(best, (time.perf_counter() - t0) / 100 * 1000)
+    assert best < 0.3, f"{best:.3f} ms/frame"
+    assert r.cache_info().misses == 1
+
+
+# --- Rotation & compositing ------------------------------------------------
+
+def _alpha_centroid(frame: np.ndarray) -> tuple:
+    ys, xs = np.nonzero(frame.any(axis=2))
+    return xs.mean(), ys.mean()
+
+
+def test_render_in_place_and_centered() -> None:
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    out = _fallback().render(frame, EMOJIS[0], (200, 150), 80)
+    assert out is frame
+    cx, cy = _alpha_centroid(frame)
+    assert abs(cx - 200) < 3 and abs(cy - 150) < 3
+    ys, xs = np.nonzero(frame.any(axis=2))
+    assert xs.max() - xs.min() <= 82 and ys.max() - ys.min() <= 82
+
+
+def test_roll_rotates_sprite_about_its_center() -> None:
+    r = _fallback()
+    upright = r.render(np.zeros((300, 300, 3), np.uint8), EMOJIS[2], (150, 150), 120)
+    tilted = r.render(np.zeros((300, 300, 3), np.uint8), EMOJIS[2], (150, 150), 120, roll_deg=30)
+    assert not np.array_equal(upright, tilted)
+    cx, cy = _alpha_centroid(tilted)
+    assert abs(cx - 150) < 4 and abs(cy - 150) < 4
+    full = r.render(np.zeros((300, 300, 3), np.uint8), EMOJIS[2], (150, 150), 120, roll_deg=360)
+    assert np.abs(full.astype(int) - upright.astype(int)).max() <= 2
+
+
+def test_positive_roll_rotates_clockwise_on_screen() -> None:
+    # A wink face is asymmetric; rotating clockwise by 90 deg maps the top of the
+    # sprite to the right side.
+    r = _fallback()
+    sprite = np.zeros((64, 64, 4), np.uint8)
+    sprite[0:8, 28:36] = (255, 255, 255, 255)  # marker at top-centre
+    frame = np.zeros((200, 200, 3), np.uint8)
+    r.composite(frame, sprite, (100, 100), roll_deg=90)
+    ys, xs = np.nonzero(frame.any(axis=2))
+    assert xs.mean() > 120 and abs(ys.mean() - 100) < 6
+
+
+@pytest.mark.parametrize(
+    "center",
+    [(-30, 150), (430, 150), (200, -30), (200, 330), (-30, -30), (430, 330), (-500, 50), (900, 900)],
+)
+@pytest.mark.parametrize("roll", [0.0, 37.0])
+def test_border_clipping_never_raises(center, roll) -> None:
+    r = _fallback()
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    r.render(frame, EMOJIS[0], center, 120, roll_deg=roll)
+    far = abs(center[0] - 200) > 400 or abs(center[1] - 150) > 400
+    assert frame.any() != far
+
+
+def test_tiny_frame_and_degenerate_sizes() -> None:
+    r = _fallback()
+    r.render(np.zeros((5, 5, 3), np.uint8), EMOJIS[0], (2, 2), 200)
+    blank = np.zeros((50, 50, 3), np.uint8)
+    for size in (0, -10, float("nan")):
+        r.render(blank, EMOJIS[0], (25, 25), size)
+    r.render(blank, EMOJIS[0], (float("nan"), 25), 20)
+    assert not blank.any()
+
+
+def test_alpha_blend_matches_exporter_formula() -> None:
+    r = _fallback()
+    sprite = np.zeros((8, 8, 4), np.uint8)
+    sprite[...] = (200, 100, 50, 128)
+    frame = np.full((8, 8, 3), 20, np.uint8)
+    r.composite(frame, sprite, (4, 4))
+    expected = (np.array([200, 100, 50]) * 128 + 20 * 127 + 127) // 255
+    assert frame[4, 4].tolist() == expected.tolist()
+
+
+def test_render_onto_bgra_layer_feeds_clean_capture() -> None:
+    r = _fallback()
+    layer = np.zeros((H, W, 4), dtype=np.uint8)
+    r.render(layer, EMOJIS[0], (W // 2, H // 2), 40)
+    assert layer[H // 2, W // 2, 3] == 255
+    assert layer[0, 0, 3] == 0
+    clean = CleanCaptureExporter().compose_clean_frame(
+        _camera(), np.zeros((H, W, 4), np.uint8), emoji_layer_bgra=layer
+    )
+    assert not np.array_equal(clean[H // 2, W // 2], _camera()[0, 0])
+    assert np.array_equal(clean[0, 0], _camera()[0, 0])
+
+
+def test_bgra_over_accumulates_alpha() -> None:
+    r = _fallback()
+    sprite = np.zeros((4, 4, 4), np.uint8)
+    sprite[...] = (0, 0, 255, 128)
+    layer = np.zeros((4, 4, 4), np.uint8)
+    r.composite(layer, sprite, (2, 2))
+    a1 = int(layer[2, 2, 3])
+    r.composite(layer, sprite, (2, 2))
+    assert a1 == 128 and 180 < layer[2, 2, 3] <= 200
+    assert layer[2, 2, 2] == 255  # colour stays pure (not darkened by empty layer)
+
+
+# --- Fallback --------------------------------------------------------------
+
+def test_missing_font_falls_back_without_raising() -> None:
+    r = _fallback()
+    assert r.uses_font is False and r.font_path is None
+    for char in EMOJIS + ("?", "", "\U0001F984"):
+        bmp = r.get_bitmap(char, 64)
+        assert bmp.shape == (64, 64, 4)
+        assert (bmp[..., 3] > 0).mean() > 0.3
+
+
+def test_corrupt_font_falls_back(tmp_path) -> None:
+    bad = tmp_path / "broken.ttf"
+    bad.write_bytes(b"not a font")
+    r = PillowEmojiRenderer(font_path=str(bad))
+    assert r.uses_font is False
+    assert r.get_bitmap(EMOJIS[0], 32)[..., 3].any()
+
+
+def test_fallback_draws_distinct_expressions() -> None:
+    r = _fallback()
+    bmps = [r.get_bitmap(c, 96) for c in EMOJIS]
+    for a, b in itertools.combinations(bmps, 2):
+        assert not np.array_equal(a, b)
+    face = bmps[0]
+    assert face[48, 48, 2] > 200 and face[48, 48, 1] > 150 and face[48, 48, 0] < 100  # yellow
+
+
+@needs_font
+def test_font_without_glyph_falls_back_per_char() -> None:
+    r = PillowEmojiRenderer()
+    bmp = r.get_bitmap("\U000E0001", 64)  # invisible tag char: no visible glyph
+    assert bmp[..., 3].any()
+
+
+def test_emoji_renderer_has_no_cross_module_dependency() -> None:
+    tree = ast.parse(inspect.getsource(emoji_module))
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+    assert not {m for m in modules if m.startswith("src")}, modules
