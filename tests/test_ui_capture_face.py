@@ -8,6 +8,8 @@ shutter flash and toast.
 Hold-to-Snap ring, Predict-vs-Measured debug overlay, capture feedback.
 [T20] Pillow colour emoji renderer: OS font detection, LRU bitmap cache,
 roll rotation, border-safe compositing, OpenCV vector fallback.
+[T21] FaceEmojiEngine: blendshape -> emoji mapper, eye geometry, frame-skip
+budget, graceful degradation without the model, plus end-to-end Dev 4 checks.
 
 All timing APIs take an explicit `now` / `timestamp` (seconds) so tests are fully
 deterministic and nothing ever sleeps.
@@ -19,8 +21,11 @@ import ast
 from datetime import datetime
 import inspect
 import itertools
+import logging
+import math
 import os
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -37,6 +42,8 @@ from src.contracts import (
     AppStateSnapshot,
     CanvasMode,
     CaptureExporterProtocol,
+    FaceEmojiProtocol,
+    FaceEmojiState,
     HandTrackingFrame,
     PinchState,
     ResizeHandle,
@@ -47,7 +54,15 @@ from src.contracts import (
     UIAction,
     UIActionType,
 )
-from src.face import PillowEmojiRenderer, find_emoji_font
+from src.face import (
+    EXPRESSION_EMOJI,
+    FaceEmojiEngine,
+    PillowEmojiRenderer,
+    face_geometry,
+    find_emoji_font,
+    map_blendshapes,
+)
+import src.face.face_emoji as face_module
 import src.face.emoji_renderer as emoji_module
 from src.ui import AirToolbar, HUDOverlay
 import src.ui.hud as hud_module
@@ -1255,3 +1270,347 @@ def test_emoji_renderer_has_no_cross_module_dependency() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module)
     assert not {m for m in modules if m.startswith("src")}, modules
+
+
+# ===========================================================================
+# [T21] Face Emoji Engine (MediaPipe FaceLandmarker blendshapes)
+# ===========================================================================
+
+FACE_MODEL = "models/face_landmarker.task"
+
+
+# --- Pure blendshape -> emoji mapper ---------------------------------------
+
+@pytest.mark.parametrize(
+    "scores,expression",
+    [
+        ({"jawOpen": 0.6}, "surprise"),
+        ({"mouthSmileLeft": 0.5, "mouthSmileRight": 0.5}, "smile"),
+        ({"eyeBlinkLeft": 0.8, "eyeBlinkRight": 0.1}, "wink"),
+        ({"eyeBlinkLeft": 0.05, "eyeBlinkRight": 0.7}, "wink"),
+        ({"browDownLeft": 0.5, "browDownRight": 0.5}, "angry"),
+        ({"mouthPucker": 0.7}, "pucker"),
+        ({}, "neutral"),
+        ({"jawOpen": 0.2, "mouthSmileLeft": 0.3, "mouthSmileRight": 0.3}, "neutral"),
+    ],
+)
+def test_map_blendshapes_six_expressions(scores, expression) -> None:
+    got_expr, emoji, conf = map_blendshapes(scores)
+    assert got_expr == expression
+    assert emoji == EXPRESSION_EMOJI[expression]
+    assert 0.0 <= conf <= 1.0
+
+
+def test_expression_emoji_table() -> None:
+    assert EXPRESSION_EMOJI == {
+        "surprise": "\U0001F62E", "smile": "\U0001F604", "wink": "\U0001F609",
+        "angry": "\U0001F620", "pucker": "\U0001F617", "neutral": "\U0001F642",
+    }
+    # Every emoji has a dedicated OpenCV fallback face in the T20 renderer.
+    assert set(EXPRESSION_EMOJI.values()) <= set(emoji_module.FALLBACK_EXPRESSIONS)
+
+
+@pytest.mark.parametrize(
+    "scores",
+    [
+        {"jawOpen": 0.45},                                       # strictly greater
+        {"mouthSmileLeft": 0.45, "mouthSmileRight": 0.45},
+        {"eyeBlinkLeft": 0.55, "eyeBlinkRight": 0.1},
+        {"eyeBlinkLeft": 0.8, "eyeBlinkRight": 0.25},
+        {"eyeBlinkLeft": 0.9, "eyeBlinkRight": 0.9},               # both closed: blink
+        {"browDownLeft": 0.425, "browDownRight": 0.425},
+        {"mouthPucker": 0.55},
+    ],
+)
+def test_map_blendshapes_thresholds_are_strict(scores) -> None:
+    assert map_blendshapes(scores)[0] == "neutral"
+
+
+def test_map_blendshapes_priority_order() -> None:
+    everything = {
+        "jawOpen": 0.9, "mouthSmileLeft": 0.9, "mouthSmileRight": 0.9,
+        "eyeBlinkLeft": 0.9, "eyeBlinkRight": 0.0, "browDownLeft": 0.9,
+        "browDownRight": 0.9, "mouthPucker": 0.9,
+    }
+    order = ["surprise", "smile", "wink", "angry", "pucker"]
+    keys = {"surprise": ["jawOpen"], "smile": ["mouthSmileLeft", "mouthSmileRight"],
+            "wink": ["eyeBlinkLeft"], "angry": ["browDownLeft", "browDownRight"],
+            "pucker": ["mouthPucker"]}
+    scores = dict(everything)
+    for expr in order:
+        assert map_blendshapes(scores)[0] == expr
+        for k in keys[expr]:
+            scores[k] = 0.0
+
+
+def test_map_blendshapes_ignores_bad_values() -> None:
+    assert map_blendshapes({"jawOpen": float("nan"), "mouthPucker": None})[0] == "neutral"
+
+
+# --- Eye geometry ------------------------------------------------------------
+
+def _face_points(center=(320.0, 240.0), eye_span=100.0, roll_deg=0.0, n=478) -> np.ndarray:
+    """Synthetic 478-point face: an oval plus eye corners at the MediaPipe indices."""
+    cx, cy = center
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    pts = np.stack([cx + 0.75 * eye_span * np.cos(t), cy + 0.15 * eye_span + eye_span * np.sin(t)], 1)
+    half = eye_span / 2
+    # subject's right eye appears on image-left in a non-mirrored frame
+    pts[33] = (cx - half, cy)
+    pts[133] = (cx - half * 0.35, cy)
+    pts[362] = (cx + half * 0.35, cy)
+    pts[263] = (cx + half, cy)
+    a = math.radians(roll_deg)
+    rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    return (pts - (cx, cy)) @ rot.T + (cx, cy)
+
+
+def test_face_geometry_level_face() -> None:
+    bbox, center, size, roll = face_geometry(_face_points(), (480, 640))
+    assert roll == pytest.approx(0.0, abs=1e-6)
+    assert center[0] == pytest.approx(320.0)
+    assert center[1] > 240.0  # emoji centre sits below the eye line
+    assert size == pytest.approx(100.0 * face_module.FACE_SIZE_PER_EYE_SPAN)
+    x1, y1, x2, y2 = bbox
+    assert all(isinstance(v, int) for v in bbox)
+    assert x1 < 320 < x2 and y1 < 240 < y2
+
+
+@pytest.mark.parametrize("roll", [-35.0, -10.0, 15.0, 40.0])
+def test_face_geometry_roll_follows_image_convention(roll) -> None:
+    _, center, size, got = face_geometry(_face_points(roll_deg=roll), (480, 640))
+    assert got == pytest.approx(roll, abs=1e-6)  # +roll = clockwise on screen (y down)
+    assert size == pytest.approx(100.0 * face_module.FACE_SIZE_PER_EYE_SPAN)
+    # centre moves along the rotated "down" direction
+    down = (-math.sin(math.radians(roll)), math.cos(math.radians(roll)))
+    off = (center[0] - 320.0, center[1] - 240.0)
+    assert off[0] * down[1] - off[1] * down[0] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_face_geometry_is_mirror_safe() -> None:
+    pts = _face_points(roll_deg=20.0)
+    mirrored = pts.copy()
+    mirrored[:, 0] = 640 - mirrored[:, 0]
+    _, _, _, roll = face_geometry(mirrored, (480, 640))
+    assert roll == pytest.approx(-20.0, abs=1e-6)
+
+
+def test_face_geometry_clips_bbox_to_frame() -> None:
+    bbox, _, _, _ = face_geometry(_face_points(center=(10.0, 10.0)), (480, 640))
+    x1, y1, x2, y2 = bbox
+    assert x1 == 0 and y1 == 0 and x2 <= 639 and y2 <= 479
+
+
+# --- Engine with an injected fake FaceLandmarker ---------------------------
+
+class _FakeFaceLandmarker:
+    def __init__(self, scores=None, points=None, raises=False) -> None:
+        self.scores = scores
+        self.points = points
+        self.raises = raises
+        self.timestamps = []
+        self.closed = False
+
+    def detect_for_video(self, image, timestamp_ms):
+        self.timestamps.append(timestamp_ms)
+        if self.raises:
+            raise RuntimeError("boom")
+        if self.points is None:
+            return SimpleNamespace(face_landmarks=[], face_blendshapes=[])
+        h, w = image.height, image.width
+        lms = [SimpleNamespace(x=x / w, y=y / h, z=0.0) for x, y in self.points]
+        cats = [SimpleNamespace(category_name=k, score=v) for k, v in (self.scores or {}).items()]
+        return SimpleNamespace(face_landmarks=[lms], face_blendshapes=[cats])
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _engine(**fake_kwargs) -> tuple:
+    fake = _FakeFaceLandmarker(**fake_kwargs)
+    engine = FaceEmojiEngine(landmarker=fake, renderer=PillowEmojiRenderer(font_path="missing.ttf"))
+    return engine, fake
+
+
+FRAME = np.zeros((480, 640, 3), dtype=np.uint8)
+
+
+def test_engine_satisfies_face_emoji_protocol() -> None:
+    engine, _ = _engine()
+    assert isinstance(engine, FaceEmojiProtocol)
+    assert isinstance(FaceEmojiEngine(model_path="missing/face.task"), FaceEmojiProtocol)
+
+
+def test_engine_detects_expression_and_geometry() -> None:
+    engine, _ = _engine(points=_face_points(roll_deg=10.0),
+                        scores={"mouthSmileLeft": 0.6, "mouthSmileRight": 0.6})
+    state = engine.process(FRAME, 0.0)
+    assert isinstance(state, FaceEmojiState)
+    assert state.detected and state.expression == "smile"
+    assert state.emoji_char == EXPRESSION_EMOJI["smile"]
+    assert state.roll_deg == pytest.approx(10.0, abs=0.5)
+    assert state.face_size_px == pytest.approx(100.0 * face_module.FACE_SIZE_PER_EYE_SPAN, rel=0.02)
+    assert state.center_xy[1] > 240.0
+    assert 0.0 < state.confidence <= 1.0
+
+
+def test_engine_no_face_returns_undetected() -> None:
+    engine, _ = _engine()
+    state = engine.process(FRAME, 0.0)
+    assert state.detected is False and state.center_xy is None
+
+
+def test_engine_infers_every_second_frame_and_reuses_state() -> None:
+    engine, fake = _engine(points=_face_points(), scores={"jawOpen": 0.8})
+    states = [engine.process(FRAME, i / 30.0) for i in range(6)]
+    assert len(fake.timestamps) == 3
+    assert states[1] is states[0] and states[3] is states[2] and states[5] is states[4]
+    assert all(s.expression == "surprise" for s in states)
+
+
+def test_engine_timestamps_strictly_increase() -> None:
+    engine = FaceEmojiEngine(landmarker=_FakeFaceLandmarker(), infer_every=1)
+    for t in (1.0, 1.0, 0.5, 1.0004, 2.0):
+        engine.process(FRAME, t)
+    ts = engine._landmarker.timestamps
+    assert ts == sorted(ts) and len(set(ts)) == len(ts)
+    assert ts[0] == 1000 and ts[-1] == 2000
+
+
+def test_engine_survives_inference_errors() -> None:
+    engine, _ = _engine(raises=True)
+    state = engine.process(FRAME, 0.0)
+    assert state.detected is False
+
+
+def test_engine_render_draws_emoji_at_face() -> None:
+    engine, _ = _engine(points=_face_points(), scores={"jawOpen": 0.8})
+    state = engine.process(FRAME, 0.0)
+    frame = FRAME.copy()
+    out = engine.render(frame, state)
+    assert out is frame
+    cx, cy = (int(round(v)) for v in state.center_xy)
+    assert frame[cy, cx].any()
+    ys, xs = np.nonzero(frame.any(axis=2))
+    width = xs.max() - xs.min() + 1
+    expected = state.face_size_px * engine.emoji_scale
+    assert abs(width - expected) <= 0.1 * expected
+
+
+def test_engine_render_onto_bgra_layer() -> None:
+    engine, _ = _engine(points=_face_points(), scores={})
+    state = engine.process(FRAME, 0.0)
+    layer = np.zeros((480, 640, 4), dtype=np.uint8)
+    engine.render(layer, state)
+    cx, cy = (int(round(v)) for v in state.center_xy)
+    assert layer[cy, cx, 3] == 255
+
+
+def test_engine_render_skips_undetected_state() -> None:
+    engine, _ = _engine()
+    frame = FRAME.copy()
+    engine.render(frame, FaceEmojiState(detected=False))
+    engine.render(frame, FaceEmojiState(detected=True, center_xy=None, face_size_px=50.0))
+    assert not frame.any()
+
+
+def test_engine_close_is_idempotent_and_disables() -> None:
+    engine, fake = _engine(points=_face_points(), scores={})
+    engine.close()
+    engine.close()
+    assert fake.closed
+    assert engine.process(FRAME, 1.0).detected is False
+
+
+# --- Graceful degradation ----------------------------------------------------
+
+def test_missing_model_disables_cleanly(caplog) -> None:
+    with caplog.at_level(logging.WARNING, logger=face_module.__name__):
+        engine = FaceEmojiEngine(model_path="definitely/missing/face_landmarker.task")
+    assert engine.enabled is False
+    assert "setup_models.py --with-face" in caplog.text
+    assert "setup_models.py --with-face" in engine.disabled_reason
+    state = engine.process(FRAME, 0.0)
+    assert state.detected is False
+    frame = FRAME.copy()
+    assert engine.render(frame, state) is frame and not frame.any()
+    engine.close()
+
+
+def test_corrupt_model_disables_cleanly(tmp_path) -> None:
+    bad = tmp_path / "face_landmarker.task"
+    bad.write_bytes(b"not a model")
+    engine = FaceEmojiEngine(model_path=str(bad))
+    assert engine.enabled is False
+    assert engine.process(FRAME, 0.0).detected is False
+
+
+@pytest.mark.skipif(not os.path.isfile(FACE_MODEL), reason="run scripts/setup_models.py --with-face")
+def test_real_face_landmarker_loads_and_handles_empty_frame() -> None:
+    engine = FaceEmojiEngine(model_path=FACE_MODEL)
+    try:
+        assert engine.enabled, engine.disabled_reason
+        state = engine.process(FRAME, 0.0)
+        assert state.detected is False
+    finally:
+        engine.close()
+
+
+def test_face_module_has_no_cross_module_dependency() -> None:
+    tree = ast.parse(inspect.getsource(face_module))
+    modules = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+    src_modules = {m for m in modules if m.startswith("src")}
+    assert src_modules <= {"src.contracts", "src.face.emoji_renderer"}, src_modules
+
+
+# ===========================================================================
+# Dev 4 end-to-end checks (T21 suite requirements)
+# ===========================================================================
+
+def test_clean_capture_png_has_drawing_but_no_toolbar_or_hud(tmp_path) -> None:
+    w, h = 640, 360
+    yy, xx = np.mgrid[0:h, 0:w]
+    camera = np.dstack([xx % 256, yy % 256, np.full_like(xx, 90)]).astype(np.uint8)
+    drawing = np.zeros((h, w, 4), np.uint8)
+    cv2.line(drawing, (100, 200), (500, 220), (255, 230, 0, 255), 6)
+    emoji = np.zeros((h, w, 4), np.uint8)
+    PillowEmojiRenderer(font_path="missing.ttf").render(emoji, EXPRESSION_EMOJI["smile"], (560, 250), 60)
+
+    exporter = CleanCaptureExporter()
+    clean = exporter.compose_clean_frame(camera, drawing, emoji)
+
+    # The live display gets toolbar + HUD drawn on its own copy.
+    display = clean.copy()
+    toolbar = AirToolbar(w, h)
+    toolbar.draw(display, AppStateSnapshot())
+    HUDOverlay().draw(display, _tracking(cursor_xy=(300.0, 200.0)), AppStateSnapshot(show_debug_overlay=True))
+    assert not np.array_equal(display, clean)
+
+    path = exporter.save_png(clean, str(tmp_path))
+    saved = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    assert saved.shape == (h, w, 3)
+    assert np.array_equal(saved, clean)                      # lossless, exactly the clean frame
+    assert np.array_equal(saved[210, 300], (255, 230, 0))    # drawn stroke present
+    assert saved[250, 560].tolist() != camera[250, 560].tolist()  # emoji present
+    band_bottom = toolbar.toolbar_rect[3]
+    assert np.array_equal(saved[:band_bottom], camera[:band_bottom])  # no toolbar pixels
+    bar_top = h - HUDOverlay.status_bar_height
+    assert np.array_equal(saved[bar_top:], camera[bar_top:])          # no HUD status bar
+
+
+@pytest.mark.parametrize("key", ["color_red", "tool_lasso", "toggle_shape", "save"])
+def test_toolbar_key_buttons_fire_by_dwell_and_by_pinch(key) -> None:
+    expected = EXPECTED_ACTIONS[key]
+    tb = AirToolbar(1280, 720)
+    pt = _center(tb, key)
+    assert tb.hit_test(pt).key == key
+    assert tb.update(pt, HOVER, 0.0) is None
+    assert tb.update(pt, HOVER, toolbar_module.DEFAULT_DWELL_SEC) == expected
+
+    tb = AirToolbar(1280, 720)
+    assert tb.update(pt, PinchState.PINCH_START, 5.0) == expected
