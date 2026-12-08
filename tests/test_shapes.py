@@ -9,6 +9,15 @@ Covers [T12] StrokePreprocessor:
 - Gentle geometry smoothing (jitter damping while preserving straight lines, circles, and polygon corners)
 - Open vs. Closed classification (open lines/arcs/U-shapes vs. closed loops with gaps up to 15-20% diag)
 - Latency budget (< 0.5 ms per stroke)
+
+Covers [T13] ShapeRecognizer:
+- ShapeRecognizerProtocol conformance, lazy package export, and caller input immutability
+- Line recognition, < 6 deg H/V axis snapping, and monotonic projection guard
+- Circle (aspect >= 0.85) vs. Ellipse semi-axes & orientation fitting
+- Triangle & Rectangle/Square recognition (< 10 deg axis-align, >= 0.88 square snap, 90 +/- 22 deg bounds)
+- CW/CCW, start-corner/mid-edge, scale, and 0..360 deg rotation invariance under noisy air-drawing
+- Anti-false-positive rejection of handwriting letters (S, M, W, 8, B, P, 6, C, U, Z), spirals, and scribbles
+- End-to-end classification latency budget (< 2.0 ms per stroke)
 """
 
 from __future__ import annotations
@@ -22,7 +31,8 @@ from typing import List, Tuple
 import numpy as np
 import pytest
 
-from src.shapes import PreprocessedStroke, StrokePreprocessor, StrokeTopology
+from src.contracts import ShapeFitResult, ShapeRecognizerProtocol, ShapeType
+from src.shapes import PreprocessedStroke, ShapeRecognizer, StrokePreprocessor, StrokeTopology
 
 
 # ---------------------------------------------------------------------------
@@ -717,3 +727,483 @@ def test_execution_latency_below_half_millisecond():
     ms_per_stroke = elapsed_ms / float(iterations * len(strokes))
 
     assert ms_per_stroke < 0.5, f"Preprocessor too slow: {ms_per_stroke:.4f} ms/stroke (budget < 0.5 ms)"
+
+
+# ===========================================================================
+# [T13] ShapeRecognizer Verification Suite
+# ===========================================================================
+
+def _rotate_points(
+    pts: np.ndarray,
+    angle_deg: float,
+    center: Tuple[float, float] = (320.0, 240.0),
+) -> np.ndarray:
+    """Rotate 2D point array `(N, 2)` around `center` by `angle_deg` degrees."""
+    rad = math.radians(angle_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    shifted = pts - np.asarray(center, dtype=np.float64)
+    rx = center[0] + c * shifted[:, 0] - s * shifted[:, 1]
+    ry = center[1] + s * shifted[:, 0] + c * shifted[:, 1]
+    return np.column_stack((rx, ry))
+
+
+def _make_rounded_polygon(
+    vertices: List[Tuple[float, float]],
+    corner_blend_frac: float = 0.12,
+    points_per_edge: int = 20,
+) -> np.ndarray:
+    """Generate a closed polygon with realistic hand-rounded corners via quadratic Bezier arcs."""
+    k = len(vertices)
+    verts = [np.asarray(v, dtype=np.float64) for v in vertices]
+    segments: List[np.ndarray] = []
+    for i in range(k):
+        p_prev = verts[(i - 1) % k]
+        p_curr = verts[i]
+        p_next = verts[(i + 1) % k]
+        a_start = p_curr + corner_blend_frac * (p_prev - p_curr)
+        a_end = p_curr + corner_blend_frac * (p_next - p_curr)
+        next_start = p_next + corner_blend_frac * (p_curr - p_next)
+
+        # Quadratic Bezier corner arc around p_curr
+        t_arc = np.linspace(0.0, 1.0, 7, endpoint=False)[:, None]
+        arc = ((1.0 - t_arc) ** 2) * a_start + 2.0 * (1.0 - t_arc) * t_arc * p_curr + (t_arc ** 2) * a_end
+        edge = np.linspace(a_end, next_start, points_per_edge, endpoint=(i == k - 1))
+        segments.append(arc)
+        segments.append(edge)
+    return np.vstack(segments)
+
+
+# ---------------------------------------------------------------------------
+# 8. Protocol Conformance, Lazy Export & Immutability
+# ---------------------------------------------------------------------------
+
+def test_lazy_package_export_keeps_preprocessor_cv2_free():
+    """Importing src.shapes or StrokePreprocessor must not load cv2 until ShapeRecognizer is accessed."""
+    code = (
+        "import sys; "
+        "import src.shapes; "
+        "from src.shapes import StrokePreprocessor; "
+        "assert 'cv2' not in sys.modules, 'cv2 loaded eagerly on src.shapes import!'; "
+        "from src.shapes import ShapeRecognizer; "
+        "assert 'cv2' in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    import src.shapes as shapes_pkg
+
+    with pytest.raises(AttributeError):
+        _ = shapes_pkg.NonExistentSymbol  # type: ignore[attr-defined]
+
+
+def test_recognizer_protocol_immutability_and_config_validation():
+    """ShapeRecognizer satisfies ShapeRecognizerProtocol, validates config, and never mutates input."""
+    rec = ShapeRecognizer()
+    assert isinstance(rec, ShapeRecognizerProtocol)
+
+    # Config bounds validation
+    with pytest.raises(ValueError):
+        ShapeRecognizer(min_confidence=0.0)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(min_confidence=1.2)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(line_snap_deg=-1.0)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(circle_aspect_threshold=0.0)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(rect_angle_tol_deg=45.0)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(rect_axis_snap_deg=-2.0)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(square_aspect_threshold=1.1)
+
+    # Caller input immutability & determinism across list, ndarray, __call__, and recognize_preprocessed
+    circle_pts = _make_circle(center=(300.0, 240.0), radius=95.0, n=75)
+    raw_list: List[Tuple[float, float]] = [(float(x), float(y)) for x, y in circle_pts]
+    raw_list_copy = list(raw_list)
+    raw_arr = circle_pts.copy()
+    raw_arr_copy = raw_arr.copy()
+
+    fit1 = rec.recognize(raw_list)
+    fit2 = rec(raw_arr)
+    fit3 = rec.recognize_preprocessed(rec.preprocessor.preprocess(raw_list))
+
+    assert raw_list == raw_list_copy
+    np.testing.assert_array_equal(raw_arr, raw_arr_copy)
+    assert fit1.is_valid and fit1.shape_type == ShapeType.CIRCLE
+    assert fit1 == fit2 == fit3
+
+    # Short / empty / stationary inputs cleanly return ShapeType.NONE (confidence == 0.0)
+    for bad in ([], [(100.0, 100.0)] * 25, _make_line((10.0, 10.0), (22.0, 10.0), n=8)):
+        res_none = rec.recognize(bad)
+        assert res_none.shape_type == ShapeType.NONE
+        assert res_none.confidence == 0.0
+        assert not res_none.is_valid
+
+
+# ---------------------------------------------------------------------------
+# 9. Primitive Classification & Snap Thresholds
+# ---------------------------------------------------------------------------
+
+def test_recognizer_line_axis_snapping_and_monotonic_guard():
+    """Line snaps to exact H/V when tilt < 6 deg, preserves diagonals, and rejects folded curves."""
+    rec = ShapeRecognizer()
+
+    # Slight horizontal tilt (4.0 deg < 6.0 deg) -> exact horizontal snap (y0 == y1)
+    dy_4deg = 300.0 * math.tan(math.radians(4.0))
+    horiz_4deg = _make_line((100.0, 200.0), (400.0, 200.0 + dy_4deg), n=50)
+    fit_h = rec.recognize([(float(x), float(y)) for x, y in horiz_4deg])
+    assert fit_h.shape_type == ShapeType.LINE
+    assert fit_h.confidence >= 0.75
+    assert fit_h.vertices is not None and len(fit_h.vertices) == 2
+    assert fit_h.vertices[0][1] == pytest.approx(fit_h.vertices[1][1], abs=1e-9)
+    assert fit_h.vertices[0][0] < fit_h.vertices[1][0]
+
+    # Reverse drawing direction preserves start->end vertex ordering
+    fit_h_rev = rec.recognize([(float(x), float(y)) for x, y in horiz_4deg[::-1]])
+    assert fit_h_rev.shape_type == ShapeType.LINE
+    assert fit_h_rev.vertices is not None
+    assert fit_h_rev.vertices[0][0] > fit_h_rev.vertices[1][0]
+
+    # Slight vertical tilt (4.5 deg < 6.0 deg) -> exact vertical snap (x0 == x1)
+    dx_4deg = 280.0 * math.tan(math.radians(4.5))
+    vert_4deg = _make_line((300.0, 100.0), (300.0 + dx_4deg, 380.0), n=50)
+    fit_v = rec.recognize([(float(x), float(y)) for x, y in vert_4deg])
+    assert fit_v.shape_type == ShapeType.LINE
+    assert fit_v.vertices is not None
+    assert fit_v.vertices[0][0] == pytest.approx(fit_v.vertices[1][0], abs=1e-9)
+
+    # Diagonal line (12 deg > 6 deg) must NOT snap flat
+    dy_12deg = 300.0 * math.tan(math.radians(12.0))
+    diag_12deg = _make_line((100.0, 200.0), (400.0, 200.0 + dy_12deg), n=50)
+    fit_d = rec.recognize([(float(x), float(y)) for x, y in diag_12deg])
+    assert fit_d.shape_type == ShapeType.LINE
+    assert fit_d.vertices is not None
+    assert abs(fit_d.vertices[1][1] - fit_d.vertices[0][1]) > 50.0
+
+    # Folded curve (forward 250 px then backward 90 px along same line) rejected by monotonic check
+    folded_partial = np.vstack((
+        _make_line((100.0, 200.0), (350.0, 200.0), n=40),
+        _make_line((350.0, 200.0), (260.0, 202.0), n=20),
+    ))
+    assert rec.recognize(folded_partial).shape_type == ShapeType.NONE
+
+
+def test_recognizer_circle_vs_ellipse_snap_and_orientation():
+    """Aspect >= 0.85 snaps to CIRCLE; < 0.85 returns ELLIPSE with accurate center, semi-axes, and angle."""
+    rec = ShapeRecognizer()
+
+    # Nearly circular ellipse (ry/rx = 90/100 = 0.90 >= 0.85) -> snaps to CIRCLE
+    near_circ = _make_ellipse(center=(320.0, 240.0), rx=100.0, ry=90.0, angle_deg=28.0, n=90)
+    fit_c = rec.recognize(near_circ)
+    assert fit_c.shape_type == ShapeType.CIRCLE
+    assert fit_c.confidence >= 0.75
+    assert fit_c.center is not None and fit_c.axes is not None
+    assert fit_c.axes[0] == pytest.approx(fit_c.axes[1], abs=1e-9)
+    assert fit_c.axes[0] == pytest.approx(95.0, abs=3.0)
+    assert fit_c.angle_deg == 0.0
+
+    # Slightly overshot freehand circle (385 deg) still snaps cleanly to CIRCLE
+    overshot = _make_circle(center=(300.0, 250.0), radius=95.0, n=95, sweep_deg=385.0)
+    fit_over = rec.recognize(overshot)
+    assert fit_over.shape_type == ShapeType.CIRCLE
+
+    # True ellipses (ry/rx = 70/140 = 0.50 < 0.85) across orientations
+    for deg in (0.0, 35.0, 90.0, 140.0):
+        ell = _make_ellipse(center=(320.0, 240.0), rx=140.0, ry=70.0, angle_deg=deg, n=95)
+        fit_e = rec.recognize(ell)
+        assert fit_e.shape_type == ShapeType.ELLIPSE
+        assert fit_e.confidence >= 0.75
+        assert fit_e.center is not None and fit_e.axes is not None
+        assert math.hypot(fit_e.center[0] - 320.0, fit_e.center[1] - 240.0) < 3.0
+        assert fit_e.axes[0] == pytest.approx(140.0, abs=4.0)
+        assert fit_e.axes[1] == pytest.approx(70.0, abs=4.0)
+        ang_diff = min(abs(fit_e.angle_deg - deg), 180.0 - abs(fit_e.angle_deg - deg))
+        assert ang_diff < 3.0
+
+
+def test_recognizer_triangle_variants_and_rounded_corners():
+    """Equilateral, right, isosceles, obtuse, and rounded-corner triangles classify as TRIANGLE."""
+    rec = ShapeRecognizer()
+
+    triangle_sets = {
+        "equilateral": [(200.0, 320.0), (400.0, 320.0), (300.0, 146.8)],
+        "right_angled": [(180.0, 140.0), (180.0, 340.0), (420.0, 340.0)],
+        "isosceles_tall": [(250.0, 360.0), (390.0, 360.0), (320.0, 110.0)],
+        "obtuse": [(140.0, 300.0), (440.0, 300.0), (230.0, 210.0)],
+    }
+    for name, verts in triangle_sets.items():
+        stroke = _make_polygon(verts, points_per_edge=22)
+        fit = rec.recognize(stroke)
+        assert fit.shape_type == ShapeType.TRIANGLE, f"{name} got {fit.shape_type}"
+        assert fit.confidence >= 0.75
+        assert fit.vertices is not None and len(fit.vertices) == 3
+
+    # Hand-rounded corners on an equilateral triangle still recover crisp 3-vertex TRIANGLE
+    rounded_tri = _make_rounded_polygon([(200.0, 320.0), (400.0, 320.0), (300.0, 146.8)], corner_blend_frac=0.11)
+    fit_rt = rec.recognize(rounded_tri)
+    assert fit_rt.shape_type == ShapeType.TRIANGLE
+    assert fit_rt.vertices is not None and len(fit_rt.vertices) == 3
+
+
+def test_recognizer_rectangle_axis_align_square_snap_and_angle_bounds():
+    """Verify < 10 deg axis-align, >= 0.88 Square snap, tilted rectangles, and non-90 deg parallelogram rejection."""
+    rec = ShapeRecognizer()
+
+    # 1. Nearly square (190 x 205 -> ratio 0.927 >= 0.88) tilted by 6 deg (< 10 deg)
+    # Must both axis-align (angle_deg == 0) AND snap to equal-side Square!
+    near_sq = _rotate_points(
+        _make_polygon([(220.0, 140.0), (410.0, 140.0), (410.0, 345.0), (220.0, 345.0)], points_per_edge=20),
+        angle_deg=6.0,
+    )
+    fit_sq = rec.recognize(near_sq)
+    assert fit_sq.shape_type == ShapeType.RECTANGLE
+    assert fit_sq.confidence >= 0.75
+    assert fit_sq.angle_deg == pytest.approx(0.0, abs=1e-9)
+    assert fit_sq.vertices is not None and len(fit_sq.vertices) == 4
+    v = np.asarray(fit_sq.vertices)
+    side_lens = np.hypot(np.roll(v[:, 0], -1) - v[:, 0], np.roll(v[:, 1], -1) - v[:, 1])
+    assert float(np.max(side_lens) - np.min(side_lens)) < 1e-6
+    # Axis-aligned edges: horizontal top/bottom and vertical left/right
+    xs_unique = np.unique(np.round(v[:, 0], 5))
+    ys_unique = np.unique(np.round(v[:, 1], 5))
+    assert len(xs_unique) == 2 and len(ys_unique) == 2
+
+    # 2. Elongated rectangle (280 x 140 -> ratio 0.50 < 0.88) rotated by 28 deg (>= 10 deg)
+    rot_rect = _rotate_points(
+        _make_rounded_polygon([(180.0, 170.0), (460.0, 170.0), (460.0, 310.0), (180.0, 310.0)], corner_blend_frac=0.09),
+        angle_deg=28.0,
+    )
+    fit_rr = rec.recognize(rot_rect)
+    assert fit_rr.shape_type == ShapeType.RECTANGLE
+    assert fit_rr.vertices is not None and len(fit_rr.vertices) == 4
+    assert abs(fit_rr.angle_deg) > 15.0
+    vr = np.asarray(fit_rr.vertices)
+    r_sides = np.sort(np.hypot(np.roll(vr[:, 0], -1) - vr[:, 0], np.roll(vr[:, 1], -1) - vr[:, 1]))
+    assert r_sides[-1] / r_sides[0] == pytest.approx(2.0, abs=0.15)
+
+    # 3. Skewed parallelogram / diamond with 50 deg & 130 deg angles (outside 90 +/- 22 deg) must NOT match RECTANGLE
+    skew_para = _make_polygon([(160.0, 320.0), (360.0, 320.0), (450.0, 170.0), (250.0, 170.0)], points_per_edge=22)
+    fit_para = rec.recognize(skew_para)
+    assert fit_para.shape_type != ShapeType.RECTANGLE
+
+
+# ---------------------------------------------------------------------------
+# 10. 4D Invariance Matrix (CW/CCW, Start Corner/Mid-Edge, Scale, Rotation + Noise)
+# ---------------------------------------------------------------------------
+
+def test_recognizer_invariance_to_direction_start_scale_and_rotation():
+    """Achieve >= 98% accuracy across CW/CCW, start offsets, scales, and 0..360 rotations with noise & hold tails."""
+    rec = ShapeRecognizer()
+    rng = np.random.default_rng(2026)
+
+    passed = 0
+    total = 0
+    mismatches: List[str] = []
+
+    for scale in (0.55, 1.0, 1.45):
+        jitter = 1.6 * min(scale, 1.0)
+        for deg in (0.0, 5.0, 33.0, 90.0, 142.0, 255.0):
+            for reverse in (False, True):
+                # 1. Line
+                ln = _rotate_points(_make_line((320.0 - 140.0 * scale, 240.0), (320.0 + 140.0 * scale, 240.0), n=48), deg)
+                if reverse:
+                    ln = ln[::-1]
+                ln_noisy = _append_stationary_tail(ln + rng.normal(0.0, jitter, ln.shape), count=28, jitter_std_px=jitter, seed=total)
+                r_ln = rec.recognize(ln_noisy)
+                total += 1
+                if r_ln.shape_type == ShapeType.LINE:
+                    passed += 1
+                else:
+                    mismatches.append(f"LINE s={scale} deg={deg} rev={reverse} -> {r_ln.shape_type}")
+
+                # 2. Circle (with ~8% gap)
+                circ = _rotate_points(_make_circle((320.0, 240.0), radius=95.0 * scale, n=80, sweep_deg=332.0), deg)
+                if reverse:
+                    circ = circ[::-1]
+                circ_noisy = _append_stationary_tail(circ + rng.normal(0.0, jitter, circ.shape), count=28, jitter_std_px=jitter, seed=total)
+                r_c = rec.recognize(circ_noisy)
+                total += 1
+                if r_c.shape_type == ShapeType.CIRCLE:
+                    passed += 1
+                else:
+                    mismatches.append(f"CIRCLE s={scale} deg={deg} rev={reverse} -> {r_c.shape_type}")
+
+                # 3. Ellipse
+                ell = _rotate_points(_make_ellipse((320.0, 240.0), rx=135.0 * scale, ry=70.0 * scale, angle_deg=0.0, n=85, sweep_deg=340.0), deg)
+                if reverse:
+                    ell = ell[::-1]
+                ell_noisy = _append_stationary_tail(ell + rng.normal(0.0, jitter, ell.shape), count=28, jitter_std_px=jitter, seed=total)
+                r_e = rec.recognize(ell_noisy)
+                total += 1
+                if r_e.shape_type == ShapeType.ELLIPSE:
+                    passed += 1
+                else:
+                    mismatches.append(f"ELLIPSE s={scale} deg={deg} rev={reverse} -> {r_e.shape_type}")
+
+                # 4. Triangle (rotated start corner via cyclic vertex shift + 12% gap)
+                tri_verts = [
+                    (320.0 - 95.0 * scale, 240.0 + 75.0 * scale),
+                    (320.0 + 95.0 * scale, 240.0 + 75.0 * scale),
+                    (320.0, 240.0 - 90.0 * scale),
+                ]
+                shift = total % 3
+                tri_verts = tri_verts[shift:] + tri_verts[:shift]
+                tri = _rotate_points(_make_polygon(tri_verts, points_per_edge=22, tail_gap_px=20.0 * scale), deg)
+                if reverse:
+                    tri = tri[::-1]
+                tri_noisy = _append_stationary_tail(tri + rng.normal(0.0, jitter, tri.shape), count=28, jitter_std_px=jitter, seed=total)
+                r_t = rec.recognize(tri_noisy)
+                total += 1
+                if r_t.shape_type == ShapeType.TRIANGLE:
+                    passed += 1
+                else:
+                    mismatches.append(f"TRIANGLE s={scale} deg={deg} rev={reverse} -> {r_t.shape_type}")
+
+                # 5. Mid-edge-started Square & Gapped Rectangle
+                hw, hh = 95.0 * scale, 95.0 * scale
+                sq_raw = _make_polygon(
+                    [(320.0 - hw, 240.0 - hh), (320.0 + hw, 240.0 - hh), (320.0 + hw, 240.0 + hh), (320.0 - hw, 240.0 + hh)],
+                    points_per_edge=20,
+                )
+                sq_mid = _rotate_points(np.roll(sq_raw, 10, axis=0), deg)
+                if reverse:
+                    sq_mid = sq_mid[::-1]
+                sq_noisy = _append_stationary_tail(sq_mid + rng.normal(0.0, jitter, sq_mid.shape), count=28, jitter_std_px=jitter, seed=total)
+                r_sq = rec.recognize(sq_noisy)
+                total += 1
+                if r_sq.shape_type == ShapeType.RECTANGLE:
+                    passed += 1
+                else:
+                    mismatches.append(f"SQUARE s={scale} deg={deg} rev={reverse} -> {r_sq.shape_type}")
+
+    accuracy = passed / float(total)
+    assert accuracy >= 0.98, f"Noisy invariance accuracy {accuracy:.3f} < 0.98 ({len(mismatches)} failures: {mismatches[:8]})"
+
+
+# ---------------------------------------------------------------------------
+# 11. Anti-False-Positive Guard (Letters, Spirals & Scribbles -> NONE)
+# ---------------------------------------------------------------------------
+
+def test_recognizer_rejects_handwriting_letters_spirals_and_scribbles():
+    """Letters (S, M, W, 8, B, P, 6, C, U, Z, L), spirals, waves, and scribbles must return ShapeType.NONE."""
+    rec = ShapeRecognizer()
+    rng = np.random.default_rng(99)
+    t = np.linspace(0.0, 1.0, 100)
+
+    negative_strokes = {
+        "letter_S": np.column_stack((300.0 + 65.0 * np.sin(2.0 * math.pi * t), 140.0 + 220.0 * t)),
+        "letter_M": _make_polygon([(150, 350), (180, 150), (260, 280), (340, 150), (370, 350)], close=False),
+        "letter_W": _make_polygon([(150, 150), (190, 350), (260, 210), (330, 350), (370, 150)], close=False),
+        "figure_8_symmetric": np.column_stack((
+            300.0 + 80.0 * np.sin(2.0 * math.pi * t),
+            250.0 + 120.0 * np.sin(2.0 * math.pi * t) * np.cos(2.0 * math.pi * t),
+        )),
+        "figure_8_asymmetric": np.vstack((
+            np.column_stack((
+                300.0 + 55.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 55)),
+                195.0 - 55.0 * np.cos(np.linspace(0.0, 2.0 * math.pi, 55)),
+            )),
+            np.column_stack((
+                300.0 - 85.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 55)),
+                335.0 - 85.0 * np.cos(np.linspace(0.0, 2.0 * math.pi, 55)),
+            )),
+        )),
+        "letter_B_two_lobes": np.vstack((
+            _make_line((200.0, 360.0), (200.0, 140.0), n=30),
+            np.column_stack((
+                200.0 + 80.0 * np.sin(np.linspace(0.0, math.pi, 30)),
+                195.0 - 55.0 * np.cos(np.linspace(0.0, math.pi, 30)),
+            )),
+            np.column_stack((
+                200.0 + 90.0 * np.sin(np.linspace(0.0, math.pi, 35)),
+                305.0 - 55.0 * np.cos(np.linspace(0.0, math.pi, 35)),
+            )),
+        )),
+        "letter_P_closed_stem": np.vstack((
+            _make_line((220.0, 380.0), (220.0, 140.0), n=35),
+            np.column_stack((
+                220.0 + 95.0 * np.sin(np.linspace(0.0, math.pi, 45)),
+                200.0 - 60.0 * np.cos(np.linspace(0.0, math.pi, 45)),
+            )),
+        )),
+        "digit_6": np.vstack((
+            np.column_stack((
+                290.0 - 70.0 * np.sin(np.linspace(0.0, 0.9 * math.pi, 35)),
+                140.0 + 190.0 * (1.0 - np.cos(np.linspace(0.0, 0.5 * math.pi, 35))),
+            )),
+            _make_circle(center=(280.0, 310.0), radius=55.0, n=55),
+        )),
+        "letter_C": _make_circle(center=(320.0, 240.0), radius=100.0, n=70, sweep_deg=260.0),
+        "letter_U": _make_polygon([(200, 140), (200, 320), (340, 320), (340, 140)], close=False),
+        "letter_Z": _make_polygon([(180, 160), (380, 160), (180, 340), (380, 340)], close=False),
+        "letter_L": _make_polygon([(200, 120), (200, 340), (360, 340)], close=False),
+        "spiral_two_turns": np.column_stack((
+            300.0 + np.linspace(20.0, 130.0, 130) * np.cos(np.linspace(0.0, 4.3 * math.pi, 130)),
+            250.0 + np.linspace(20.0, 130.0, 130) * np.sin(np.linspace(0.0, 4.3 * math.pi, 130)),
+        )),
+        "sine_wave": np.column_stack((
+            np.linspace(100.0, 500.0, 100),
+            240.0 + 45.0 * np.sin(np.linspace(0.0, 3.5 * math.pi, 100)),
+        )),
+        "folded_hairpin": np.vstack((
+            _make_line((100.0, 200.0), (360.0, 200.0), n=45),
+            _make_line((360.0, 200.0), (106.0, 204.0), n=45),
+        )),
+        "zigzag_scribble": _make_polygon(
+            [(120, 200), (200, 120), (240, 300), (320, 130), (380, 310), (460, 180)],
+            close=False,
+        ),
+        "random_walk_scribble": np.cumsum(rng.normal(0.0, 14.0, size=(120, 2)), axis=0) + np.array([320.0, 240.0]),
+    }
+
+    for name, stroke in negative_strokes.items():
+        fit = rec.recognize([(float(x), float(y)) for x, y in stroke])
+        assert fit.shape_type == ShapeType.NONE, (
+            f"False positive on {name}: matched {fit.shape_type} (conf={fit.confidence:.3f})"
+        )
+        assert fit.confidence == 0.0
+        assert not fit.is_valid
+
+
+# ---------------------------------------------------------------------------
+# 12. End-to-End Recognition Performance Budget (< 2.0 ms per stroke)
+# ---------------------------------------------------------------------------
+
+def test_recognizer_execution_latency_below_2_milliseconds():
+    """Average end-to-end classification latency (preprocess + recognize) must stay < 2.0 ms/stroke."""
+    rec = ShapeRecognizer()
+    rng = np.random.default_rng(2027)
+
+    raw_workloads = [
+        _make_line((120.0, 180.0), (460.0, 290.0), n=80, uneven=True),
+        _make_circle((320.0, 240.0), radius=105.0, n=110, sweep_deg=348.0, uneven=True),
+        _make_ellipse((320.0, 240.0), rx=145.0, ry=72.0, angle_deg=32.0, n=110),
+        _make_polygon([(200.0, 320.0), (410.0, 320.0), (305.0, 145.0)], points_per_edge=30),
+        _make_polygon([(180.0, 160.0), (450.0, 160.0), (450.0, 320.0), (180.0, 320.0)], points_per_edge=26),
+    ]
+    strokes: List[List[Tuple[float, float]]] = []
+    for i, base in enumerate(raw_workloads):
+        noisy = base + rng.normal(0.0, 2.0, size=base.shape)
+        held = _append_stationary_tail(noisy, count=35, jitter_std_px=2.0, seed=i)
+        strokes.append([(float(x), float(y)) for x, y in held])
+
+    # Warm-up pass
+    for s in strokes:
+        assert rec.recognize(s).is_valid
+
+    iterations = 120
+    t0 = time.perf_counter()
+    for _ in range(iterations):
+        for s in strokes:
+            res = rec.recognize(s)
+            assert res.is_valid
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    ms_per_stroke = elapsed_ms / float(iterations * len(strokes))
+
+    assert ms_per_stroke < 2.0, f"ShapeRecognizer too slow: {ms_per_stroke:.4f} ms/stroke (budget < 2.0 ms)"
