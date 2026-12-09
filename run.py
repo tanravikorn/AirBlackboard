@@ -1,46 +1,103 @@
 #!/usr/bin/env python3
 """
-run.py - Main entry point for the AirBlackboard 3D Hand Air-Drawing application.
+run.py - [T19] AirBlackboard v2 entry point (Dev 4 integration).
+
+Wires the v2 modules together strictly through `src/contracts.py`:
+
+    camera --> TrackingPipeline (Dev 1) --> HandTrackingFrame
+           --> AirToolbar.update()  -> UIAction -> AirBlackboardApp.apply_action()
+           --> PEN: SceneManager stroke + SnapController Hold-to-Snap (Dev 2 / Dev 3)
+               ERASER: SceneManager.erase_at()   LASSO: SceneManager.handle_lasso()
+           --> FaceEmojiEngine (optional, every 2nd frame)
+           --> CleanCaptureExporter (camera + drawing + emoji, never HUD)
+           --> SceneManager.compose() -> emoji -> AirToolbar.draw() -> HUDOverlay.draw()
+
+Usage:
+    python run.py                         # webcam
+    python run.py --demo                  # animated simulated hand, no camera / model
+    python run.py --synthetic             # blank frames, no hand, no camera / model
+    python run.py --demo --save-frames 10 # headless: write test_frame_XX.png and exit
+
+Keys: 1-7 colour, E eraser, L lasso, A auto-shape, F face emoji, M tracker mode,
+D debug overlay, S save PNG, Z/Y undo/redo, +/- size, C clear, T canvas mode,
+K skeleton, H help, R reconnect camera, Q/Esc quit.
 """
 
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
 import os
 import sys
-import time
-import argparse
 import threading
-import numpy as np
+import time
+from typing import Callable, Dict, Optional, Tuple
+
 import cv2
+import numpy as np
 
-# Set MPLCONFIGDIR early
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl")
+from src.capture import CaptureController, alpha_over
+from src.contracts import (
+    COLOR_ORDER,
+    PALETTE,
+    AppStateSnapshot,
+    CanvasMode,
+    FaceEmojiState,
+    HandTrackingFrame,
+    PinchState,
+    ToolType,
+    TrackerMode,
+    TrackingStatus,
+    UIAction,
+    UIActionType,
+)
+from src.scene import SceneManager
+from src.shapes import SnapController
+from src.tracking import TrackingPipeline, TrackingPipelineConfig, generate_simulated_hand_pose
+from src.ui import AirToolbar, HUDOverlay
 
-from src.legacy_hand_detector import HandDetector, generate_simulated_hand_pose
-from src.legacy_pinch_tracker import PinchTracker, PinchState
-from src.legacy_canvas import AirCanvas, CanvasMode
-from src.legacy_ui import UIOverlay
+WINDOW_NAME = "AirBlackboard v2"
+CANVAS_MODES = (CanvasMode.OVERLAY, CanvasMode.SPLIT, CanvasMode.FULL_CANVAS)
+TRACKER_MODES = (TrackerMode.KALMAN, TrackerMode.ONE_EURO, TrackerMode.RAW)
+BRUSH_RANGE = (1, 40)
+BRUSH_STEP = 2
+ERASER_RANGE = (8, 120)
+ERASER_STEP = 6
+_PEN_DOWN = (PinchState.PINCH_START, PinchState.PINCHING)
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="AirBlackboard - 3D Hand Air Canvas")
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="AirBlackboard v2 - touchless 3D hand air canvas")
     parser.add_argument("--camera", type=int, default=0, help="Webcam device index (default: 0)")
     parser.add_argument("--width", type=int, default=1280, help="Camera width (default: 1280)")
     parser.add_argument("--height", type=int, default=720, help="Camera height (default: 720)")
-    parser.add_argument("--model", type=str, default="models/hand_landmarker.task", help="Path to hand landmarker model")
-    parser.add_argument("--no-flip", action="store_true", help="Do not horizontally mirror the camera feed")
-    parser.add_argument("--min-cutoff", type=float, default=1.0, help="1€ filter min cutoff Hz (default: 1.0)")
-    parser.add_argument("--beta", type=float, default=0.015, help="1€ filter beta coefficient (default: 0.015)")
-    parser.add_argument("--synthetic", action="store_true", help="Run with synthetic test frames (for headless/testing)")
-    parser.add_argument("--demo", action="store_true", help="Run animated 3D hand drawing simulation demo")
-    parser.add_argument("--fps", type=float, default=60.0, help="Target framerate (default: 60.0)")
-    parser.add_argument("--save-frames", type=int, default=0, help="Save N frames and exit (for headless test/verification)")
-    return parser.parse_args()
+    parser.add_argument("--model", type=str, default="models/hand_landmarker.task",
+                        help="Path to hand landmarker model")
+    parser.add_argument("--face-model", type=str, default="models/face_landmarker.task",
+                        help="Path to optional face landmarker model")
+    parser.add_argument("--no-flip", action="store_true", help="Do not mirror the camera feed")
+    parser.add_argument("--tracker", choices=[m.value.lower() for m in TRACKER_MODES], default="kalman",
+                        help="Initial tracker mode (default: kalman)")
+    parser.add_argument("--min-cutoff", type=float, default=1.0, help="1-Euro min cutoff Hz (ONE_EURO mode)")
+    parser.add_argument("--beta", type=float, default=0.015, help="1-Euro beta (ONE_EURO mode)")
+    parser.add_argument("--face", action="store_true", help="Start with Face Emoji enabled")
+    parser.add_argument("--output-dir", type=str, default="captures", help="Clean Capture PNG folder")
+    parser.add_argument("--synthetic", action="store_true", help="Blank frames, no hand (headless tests)")
+    parser.add_argument("--demo", action="store_true", help="Animated simulated hand, no camera/model")
+    parser.add_argument("--fps", type=float, default=60.0, help="Target framerate (default: 60)")
+    parser.add_argument("--save-frames", type=int, default=0,
+                        help="Save N display frames as test_frame_XX.png and exit")
+    return parser.parse_args(argv)
 
+
+# ---------------------------------------------------------------------------
+# Camera
+# ---------------------------------------------------------------------------
 
 class ThreadedCamera:
     """
-    Decoupled background camera capture thread.
-    Prevents webcam sensor read locks from capping the rendering loop,
-    enabling silky-smooth 60+ FPS tracking and spline rendering.
+    Background capture thread so sensor reads never cap the render loop
+    (60+ FPS); the latest frame is shared under a `threading.Lock`.
     """
 
     def __init__(self, cap: cv2.VideoCapture):
@@ -75,285 +132,530 @@ class ThreadedCamera:
 
 
 def init_camera(camera_idx: int = 0, width: int = 1280, height: int = 720, target_fps: float = 60.0):
-    """
-    Open webcam using AVFoundation on macOS or standard backend on Linux/Windows.
-    Requests 60 FPS and wraps in ThreadedCamera for low-latency throughput.
-    """
+    """Open a webcam (AVFoundation on macOS), request 60 FPS and wrap it in ThreadedCamera."""
     backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
     candidate_indices = [camera_idx] + [i for i in range(4) if i != camera_idx]
 
     for idx in candidate_indices:
         try:
             raw_cap = cv2.VideoCapture(idx, backend)
-            if raw_cap.isOpened():
-                raw_cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-                raw_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-                raw_cap.set(cv2.CAP_PROP_FPS, target_fps)
+            if not raw_cap.isOpened():
+                continue
+            raw_cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            raw_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            raw_cap.set(cv2.CAP_PROP_FPS, target_fps)
 
-                # Read warm-up frames to ensure sensor & exposure are ready
-                valid = False
-                frame = None
-                for _ in range(5):
-                    ret, test_frame = raw_cap.read()
-                    if ret and test_frame is not None and test_frame.size > 0:
-                        valid = True
-                        frame = test_frame
-                        break
-                    time.sleep(0.04)
+            frame = None
+            for _ in range(5):  # warm-up so exposure settles
+                ret, test_frame = raw_cap.read()
+                if ret and test_frame is not None and test_frame.size > 0:
+                    frame = test_frame
+                    break
+                time.sleep(0.04)
 
-                if valid:
-                    actual_w = int(raw_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                    actual_h = int(raw_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                    if actual_w <= 0 or actual_h <= 0 and frame is not None:
-                        actual_h, actual_w, _ = frame.shape
-                    
-                    threaded_cap = ThreadedCamera(raw_cap)
-                    print(f"Camera successfully initialized on index {idx} ({actual_w}x{actual_h} @ requested {target_fps:.0f} FPS)!")
-                    return threaded_cap, idx, actual_w, actual_h
-                else:
-                    raw_cap.release()
+            if frame is None:
+                raw_cap.release()
+                continue
+            actual_h, actual_w = frame.shape[:2]
+            print(f"Camera initialized on index {idx} ({actual_w}x{actual_h} @ requested {target_fps:.0f} FPS)")
+            return ThreadedCamera(raw_cap), idx, actual_w, actual_h
         except Exception:
             pass
 
     return None, -1, 0, 0
 
 
-def main():
-    args = parse_args()
+# ---------------------------------------------------------------------------
+# Camera-free detectors for --demo / --synthetic (inject into TrackingPipeline)
+# ---------------------------------------------------------------------------
 
-    print("=" * 60)
-    print(" AirBlackboard - 3D Hand Tracking & Air-Drawing Studio")
-    print("=" * 60)
-    print(f"Loading Hand Landmarker model: {args.model}")
+class SimulatedHandDetector:
+    """Feeds Dev 1's animated `generate_simulated_hand_pose` through the real pipeline."""
 
-    try:
-        detector = HandDetector(
-            model_path=args.model,
-            num_hands=1,
-            enable_filter=True
+    def detect_primary(self, frame_bgr: np.ndarray, timestamp: Optional[float] = None):
+        h, w = frame_bgr.shape[:2]
+        return generate_simulated_hand_pose(float(timestamp or 0.0), w, h)
+
+    def close(self) -> None:
+        pass
+
+
+class NoHandDetector:
+    """Never detects a hand (headless --synthetic smoke runs)."""
+
+    def detect_primary(self, frame_bgr: np.ndarray, timestamp: Optional[float] = None):
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Application
+# ---------------------------------------------------------------------------
+
+def _make_face_engine(model_path: str):
+    from src.face import FaceEmojiEngine
+
+    return FaceEmojiEngine(model_path=model_path)
+
+
+class AirBlackboardApp:
+    """
+    One frame of AirBlackboard v2: tracking -> toolbar -> scene/snap/lasso ->
+    face emoji -> clean capture -> display composition. I/O free (no camera,
+    window or keyboard polling), so it runs headless in tests.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        pipeline,
+        *,
+        output_dir: str = "captures",
+        face_engine_factory: Optional[Callable[[], object]] = None,
+        face_enabled: bool = False,
+        capture: Optional[CaptureController] = None,
+    ) -> None:
+        self.pipeline = pipeline
+        self.scene = SceneManager(width, height)
+        self.snap = SnapController()
+        self.toolbar = AirToolbar(width, height)
+        self.hud = HUDOverlay()
+        self.capture = capture or CaptureController(output_dir=output_dir)
+        self._face_factory = face_engine_factory
+        self._face_engine = None
+        self.face_state: FaceEmojiState = FaceEmojiState(detected=False)
+
+        self.active_tool = ToolType.PEN
+        self.color_name = COLOR_ORDER[0]
+        self.brush_size = 5
+        self.eraser_size = 24
+        self.canvas_mode = CanvasMode.OVERLAY
+        self.auto_shape = True
+        self.face_enabled = False
+        self.show_debug = False
+        self.tracker_mode = getattr(pipeline, "mode", TrackerMode.KALMAN)
+
+        self._pen_down = False
+        self._down_tool: Optional[ToolType] = None
+        self._last_pt: Optional[Tuple[float, float]] = None
+        self.last_tracking: Optional[HandTrackingFrame] = None
+        self.last_capture_path: Optional[str] = None
+        if face_enabled:
+            self.set_face_enabled(True)
+
+    # ------------------------------------------------------------- snapshot
+    def snapshot(self, now: float) -> AppStateSnapshot:
+        return AppStateSnapshot(
+            active_tool=self.active_tool,
+            active_color_name=self.color_name,
+            brush_size=self.brush_size,
+            eraser_size=self.eraser_size,
+            canvas_mode=self.canvas_mode,
+            auto_shape_enabled=self.auto_shape,
+            face_emoji_enabled=self.face_enabled,
+            tracker_mode=self.tracker_mode,
+            show_debug_overlay=self.show_debug,
+            can_undo=self.scene.can_undo,
+            can_redo=self.scene.can_redo,
+            selection_box=self.scene.selection_box,
+            lasso_points=self.scene.lasso_points,
+            countdown_remaining_sec=self.capture.countdown_remaining(now),
+            toast_message=self.capture.toast_message(now),
         )
-    except Exception as e:
-        print(f"Error initializing hand detector: {e}")
-        sys.exit(1)
 
-    tracker = PinchTracker(
-        min_cutoff=args.min_cutoff,
-        beta=args.beta
+    # -------------------------------------------------------------- actions
+    def apply_action(self, action: UIAction, now: float) -> None:
+        """Single dispatcher for toolbar UIActions and keyboard shortcuts."""
+        t, v = action.action_type, action.value
+        if t is UIActionType.SET_COLOR and v in PALETTE:
+            self.color_name = v
+            if self.active_tool is not ToolType.PEN:  # picking a colour means drawing
+                self._set_tool(ToolType.PEN)
+        elif t is UIActionType.SET_TOOL and isinstance(v, ToolType):
+            self._set_tool(v)
+        elif t is UIActionType.BRUSH_INC:
+            self._resize_tool(+1)
+        elif t is UIActionType.BRUSH_DEC:
+            self._resize_tool(-1)
+        elif t is UIActionType.TOGGLE_AUTO_SHAPE:
+            self.auto_shape = not self.auto_shape
+            self.snap.set_enabled(self.auto_shape)
+        elif t is UIActionType.TOGGLE_FACE_EMOJI:
+            self.set_face_enabled(not self.face_enabled, now)
+        elif t is UIActionType.TOGGLE_CANVAS_MODE:
+            self.canvas_mode = CANVAS_MODES[(CANVAS_MODES.index(self.canvas_mode) + 1) % len(CANVAS_MODES)]
+        elif t is UIActionType.CYCLE_TRACKER_MODE:
+            self.set_tracker_mode(TRACKER_MODES[(TRACKER_MODES.index(self.tracker_mode) + 1) % len(TRACKER_MODES)])
+        elif t is UIActionType.TOGGLE_DEBUG_OVERLAY:
+            self.show_debug = not self.show_debug
+        elif t is UIActionType.UNDO:
+            self._finish_gesture()
+            self.scene.undo()
+        elif t is UIActionType.REDO:
+            self._finish_gesture()
+            self.scene.redo()
+        elif t is UIActionType.CLEAR:
+            self._finish_gesture()
+            self.scene.clear()
+        elif t is UIActionType.CAPTURE_SAVE:
+            # Touchless: the toolbar Save starts the 3 s countdown so the hand can leave the frame.
+            if v == "instant":
+                self.capture.request_instant()
+            else:
+                self.capture.request(now)
+
+    def _set_tool(self, tool: ToolType) -> None:
+        if tool is self.active_tool:
+            return
+        self._finish_gesture()
+        if tool is not ToolType.LASSO:
+            self.scene.clear_selection()
+        self.active_tool = tool
+
+    def _resize_tool(self, direction: int) -> None:
+        if self.active_tool is ToolType.ERASER:
+            lo, hi = ERASER_RANGE
+            self.eraser_size = int(min(max(self.eraser_size + direction * ERASER_STEP, lo), hi))
+        else:
+            lo, hi = BRUSH_RANGE
+            self.brush_size = int(min(max(self.brush_size + direction * BRUSH_STEP, lo), hi))
+
+    def set_tracker_mode(self, mode: TrackerMode) -> None:
+        self._finish_gesture()
+        if hasattr(self.pipeline, "set_mode"):
+            self.pipeline.set_mode(mode)
+        self.tracker_mode = mode
+
+    def set_face_enabled(self, enabled: bool, now: float = 0.0) -> None:
+        if enabled and self._face_engine is None and self._face_factory is not None:
+            self._face_engine = self._face_factory()  # lazy: model only loads when first used
+        engine = self._face_engine
+        self.face_enabled = bool(enabled) and engine is not None and bool(getattr(engine, "enabled", True))
+        if enabled and not self.face_enabled:
+            # Optional plugin: say why on screen, keep everything else running.
+            self.capture.toast.show("Face emoji unavailable: run scripts/setup_models.py --with-face", now)
+        if not self.face_enabled:
+            self.face_state = FaceEmojiState(detected=False)
+
+    @property
+    def face_available(self) -> bool:
+        return self._face_engine is not None and getattr(self._face_engine, "enabled", True)
+
+    # ----------------------------------------------------------- keyboard
+    KEY_ACTIONS: Dict[int, UIAction] = {
+        **{ord(str(i + 1)): UIAction(UIActionType.SET_COLOR, name) for i, name in enumerate(COLOR_ORDER)},
+        ord("l"): UIAction(UIActionType.SET_TOOL, ToolType.LASSO),
+        ord("a"): UIAction(UIActionType.TOGGLE_AUTO_SHAPE),
+        ord("f"): UIAction(UIActionType.TOGGLE_FACE_EMOJI),
+        ord("m"): UIAction(UIActionType.CYCLE_TRACKER_MODE),
+        ord("d"): UIAction(UIActionType.TOGGLE_DEBUG_OVERLAY),
+        ord("s"): UIAction(UIActionType.CAPTURE_SAVE, "instant"),
+        ord("z"): UIAction(UIActionType.UNDO),
+        ord("y"): UIAction(UIActionType.REDO),
+        ord("c"): UIAction(UIActionType.CLEAR),
+        ord("t"): UIAction(UIActionType.TOGGLE_CANVAS_MODE),
+        ord("+"): UIAction(UIActionType.BRUSH_INC),
+        ord("="): UIAction(UIActionType.BRUSH_INC),
+        ord("-"): UIAction(UIActionType.BRUSH_DEC),
+        ord("_"): UIAction(UIActionType.BRUSH_DEC),
+    }
+
+    def handle_key(self, key: int, now: float) -> bool:
+        """Apply an app hotkey. Returns True if the key was used (R / Q live in main())."""
+        if key < 0 or key == 255:
+            return False
+        lower = ord(chr(key).lower()) if 0 <= key < 128 else key
+        if lower == ord("e"):  # toggle eraser <-> pen
+            tool = ToolType.PEN if self.active_tool is ToolType.ERASER else ToolType.ERASER
+            self.apply_action(UIAction(UIActionType.SET_TOOL, tool), now)
+            return True
+        if lower == ord("l") and self.active_tool is ToolType.LASSO:  # L again -> back to pen
+            self.apply_action(UIAction(UIActionType.SET_TOOL, ToolType.PEN), now)
+            return True
+        if lower == ord("k"):
+            self.hud.toggle_skeleton()
+            return True
+        if lower == ord("h"):
+            self.hud.toggle_help()
+            return True
+        action = self.KEY_ACTIONS.get(lower)
+        if action is None:
+            return False
+        self.apply_action(action, now)
+        return True
+
+    # ------------------------------------------------------- tool dispatch
+    def _finish_gesture(self, lasso_stop: bool = True) -> None:
+        """End whatever the pen-down gesture was doing (stroke, erase drag, lasso loop)."""
+        if not self._pen_down:
+            return
+        tool, self._pen_down, self._down_tool = self._down_tool, False, None
+        if tool is ToolType.PEN:
+            self.snap.reset()
+            self.scene.end_stroke()
+        elif tool is ToolType.ERASER:
+            self.scene.end_erase_gesture()
+        elif tool is ToolType.LASSO and lasso_stop and self._last_pt is not None:
+            self.scene.handle_lasso(self._last_pt, PinchState.PINCH_STOP)
+
+    def _dispatch_tools(self, tracking: HandTrackingFrame, over_toolbar: bool) -> None:
+        pt = tracking.cursor_xy
+        lost = pt is None or tracking.tracking_status is TrackingStatus.LOST
+        pinch = tracking.pinch_state
+        tool = ToolType.ERASER if tracking.is_eraser_gesture else self.active_tool
+
+        # Pen-up, lost hand, toolbar, or a tool switch mid-gesture: close the gesture.
+        if self._pen_down and (lost or over_toolbar or pinch not in _PEN_DOWN or tool is not self._down_tool):
+            normal_release = not lost and not over_toolbar and tool is self._down_tool
+            if normal_release and tool is ToolType.PEN:
+                # Let SnapController finalise a snapped shape before the stroke is committed.
+                self.snap.update(replace(tracking, pinch_state=PinchState.PINCH_STOP), ToolType.PEN,
+                                 scene=self.scene)
+            # A normal lasso release reaches the lasso below with this frame's own STOP.
+            self._finish_gesture(lasso_stop=not (normal_release and tool is ToolType.LASSO))
+
+        if lost or over_toolbar:
+            return
+        self._last_pt = pt
+
+        if tool is ToolType.LASSO:
+            # Lasso needs hover samples too (handles, MOVE, delete) - every frame.
+            state = pinch if (self._pen_down or pinch is not PinchState.PINCHING) else PinchState.HOVER
+            self.scene.handle_lasso(pt, state)
+            if pinch is PinchState.PINCH_START:
+                self._pen_down, self._down_tool = True, ToolType.LASSO
+            return
+
+        if pinch is PinchState.PINCH_START and not self._pen_down:
+            self._pen_down, self._down_tool = True, tool
+            if tool is ToolType.PEN:
+                self.scene.start_stroke(pt, PALETTE[self.color_name], self.brush_size)
+            else:
+                self.scene.begin_erase_gesture()
+        elif not self._pen_down:
+            return  # hovering, or a pinch that began on the toolbar / before a tool switch
+
+        if tool is ToolType.PEN:
+            if not self.snap.is_snapped:  # after a snap the pinch drag-resizes the shape
+                self.scene.continue_stroke(pt)
+            self.snap.update(tracking, ToolType.PEN,
+                             raw_points=self.scene.active_stroke_points, scene=self.scene)
+        else:
+            self.scene.erase_at(pt, self.eraser_size / 2.0)
+
+    # ------------------------------------------------------------- face
+    def _update_face(self, frame_bgr: np.ndarray, now: float) -> None:
+        if not self.face_enabled or self._face_engine is None:
+            self.face_state = FaceEmojiState(detected=False)
+            return
+        self.face_state = self._face_engine.process(frame_bgr, now)
+
+    def emoji_layer(self, height: int, width: int) -> Optional[np.ndarray]:
+        """Transparent BGRA layer with the current emoji, for Clean Capture."""
+        if not (self.face_enabled and self.face_state.detected and self._face_engine is not None):
+            return None
+        layer = np.zeros((height, width, 4), dtype=np.uint8)
+        self._face_engine.render(layer, self.face_state)
+        return layer
+
+    # -------------------------------------------------------------- step
+    def step(self, frame_bgr: np.ndarray, now: float, fps: float = 0.0) -> np.ndarray:
+        """Process one mirrored camera frame and return the display frame."""
+        tracking = self.pipeline.process(frame_bgr, now)
+        self.last_tracking = tracking
+        h, w = frame_bgr.shape[:2]
+        if (self.toolbar.width, self.toolbar.height) != (w, h):
+            self.toolbar.resize(w, h)
+
+        action = self.toolbar.update(tracking.cursor_xy, tracking.pinch_state, now)
+        if action is not None:
+            self.apply_action(action, now)
+        self._dispatch_tools(tracking, self.toolbar.is_cursor_over_toolbar or action is not None)
+        self._update_face(frame_bgr, now)
+
+        # Clean Capture before any HUD exists: camera + drawing (+ emoji) only.
+        if self.capture.poll(now):
+            self.last_capture_path = self.capture.capture(
+                frame_bgr, self.scene.render_drawing_layer(), self.emoji_layer(h, w), now
+            )
+            if self.last_capture_path:
+                print(f"[CAPTURE] Saved {self.last_capture_path}")
+
+        state = self.snapshot(now)
+        display = self.scene.compose(frame_bgr, self.canvas_mode)
+        if self.face_enabled and self.face_state.detected and self.canvas_mode is CanvasMode.OVERLAY:
+            self._face_engine.render(display, self.face_state)
+        self.toolbar.draw(display, state)
+        self.hud.draw(display, tracking, state, fps=fps, flash_alpha=self.capture.flash_alpha(now),
+                      top_inset=self.toolbar.toolbar_rect[3])
+        return display
+
+    def close(self) -> None:
+        self._finish_gesture()
+        if self._face_engine is not None:
+            self._face_engine.close()
+        if hasattr(self.pipeline, "close"):
+            self.pipeline.close()
+
+
+# ---------------------------------------------------------------------------
+# main loop (camera, window, keyboard)
+# ---------------------------------------------------------------------------
+
+def draw_camera_offline(frame: np.ndarray, message: str) -> None:
+    h, w = frame.shape[:2]
+    lines = [
+        "WEBCAM NOT DETECTED / PERMISSION NEEDED",
+        message,
+        "macOS: System Settings > Privacy & Security > Camera",
+        "Press R to reconnect, or run: python run.py --demo",
+    ]
+    box_w, box_h = min(620, w - 40), 22 * len(lines) + 30
+    x1, y1 = (w - box_w) // 2, (h - box_h) // 2
+    roi = frame[y1:y1 + box_h, x1:x1 + box_w]
+    roi[:] = (roi.astype(np.uint16) * 3 // 10 + np.array((20, 20, 30), np.uint16) * 7 // 10).astype(np.uint8)
+    cv2.rectangle(frame, (x1, y1), (x1 + box_w - 1, y1 + box_h - 1), (50, 120, 240), 2)
+    for i, text in enumerate(lines):
+        color = (0, 140, 255) if i == 0 else (225, 225, 225)
+        cv2.putText(frame, text, (x1 + 20, y1 + 30 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+
+def build_pipeline(args: argparse.Namespace):
+    config = TrackingPipelineConfig(
+        tracker_mode=TrackerMode(args.tracker.upper()),
+        one_euro_2d_min_cutoff=args.min_cutoff,
+        one_euro_2d_beta=args.beta,
+        model_path=args.model,
     )
-    canvas = AirCanvas(width=args.width, height=args.height)
-    ui = UIOverlay(width=args.width, height=args.height)
+    if args.demo:
+        return TrackingPipeline(config, detector=SimulatedHandDetector())
+    if args.synthetic:
+        return TrackingPipeline(config, detector=NoHandDetector())
+    return TrackingPipeline(config)
 
-    # Initialize video capture
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    headless = args.save_frames > 0 and (args.demo or args.synthetic)
+
+    print("=" * 60)
+    print(" AirBlackboard v2 - Touchless 3D Hand Air-Drawing Studio")
+    print("=" * 60)
+    try:
+        pipeline = build_pipeline(args)
+    except FileNotFoundError as exc:
+        print(f"[ERROR] {exc}\nRun `python scripts/setup_models.py`, or try `python run.py --demo`.")
+        return 1
+
     cap = None
     camera_online = False
-    consecutive_cam_failures = 0
-
-    if not args.synthetic and not args.demo:
-        print(f"Searching for camera (requested index: {args.camera}, target {args.fps:.0f} FPS)...")
-        cap, actual_idx, actual_w, actual_h = init_camera(args.camera, args.width, args.height, target_fps=args.fps)
+    width, height = args.width, args.height
+    if not (args.demo or args.synthetic):
+        print(f"Searching for camera (index {args.camera}, target {args.fps:.0f} FPS)...")
+        cap, _, cam_w, cam_h = init_camera(args.camera, args.width, args.height, args.fps)
         if cap is not None:
-            camera_online = True
-            canvas.width = actual_w
-            canvas.height = actual_h
-            ui.width = actual_w
-            ui.height = actual_h
-            ui._init_toolbar()
+            camera_online, width, height = True, cam_w, cam_h
         else:
-            print("\n" + "!" * 60)
-            print("WARNING: Could not connect to camera.")
-            print("If running on macOS, ensure Camera permissions are granted:")
-            print("  System Settings -> Privacy & Security -> Camera -> Enable for your Terminal/IDE.")
-            print("You can press 'R' inside the app window at any time to reconnect.")
-            print("!" * 60 + "\n")
+            print("WARNING: could not connect to a camera. Press R in the window to retry.")
 
-    window_name = "AirBlackboard - 3D Hand Air Canvas"
-    if not (args.synthetic or args.demo) or args.save_frames == 0:
-        cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+    app = AirBlackboardApp(
+        width, height, pipeline,
+        output_dir=args.output_dir,
+        face_engine_factory=lambda: _make_face_engine(args.face_model),
+        face_enabled=args.face,
+    )
+    if not headless:
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+        print(__doc__.split("Keys:")[1].strip() if "Keys:" in __doc__ else "")
 
-    prev_time = time.time()
-    fps = 30.0
-    frame_count = 0
-    saved_count = 0
-
-    print("\nControls:")
-    print("  * Pinch Thumb + Index to Draw")
-    print("  * Separate fingers to Stop Drawing")
-    print("  * Change hand 3D angle (Pitch, Yaw, Roll) seamlessly")
-    print("  * Key '1'-'7': Colors | 'E': Eraser | 'C': Clear | 'Z': Undo")
-    print("  * Key 'T': Toggle Mode | 'R': Reconnect Camera | 'K': Skeleton | 'Q': Quit")
-    print("\nReady! Starting tracking loop...\n")
+    fps, last = 0.0, time.perf_counter()
+    sim_t0 = time.monotonic()
+    saved = 0
+    failures = 0
+    background = np.full((height, width, 3), (30, 30, 35), dtype=np.uint8)
+    exit_code = 0
 
     try:
         while True:
-            t_now = time.time()
-            dt = t_now - prev_time
-            prev_time = t_now
+            tick = time.perf_counter()
+            dt = tick - last
+            last = tick
             if dt > 0:
-                fps = 0.9 * fps + 0.1 * (1.0 / dt)
+                fps = 1.0 / dt if fps == 0.0 else 0.9 * fps + 0.1 / dt
+            # Headless runs use a fixed virtual clock so saved frames are deterministic.
+            now = sim_t0 + saved / max(args.fps, 1.0) if headless else time.monotonic()
 
-            # Capture or synthesize frame
-            if camera_online and cap is not None and not args.demo and not args.synthetic:
-                ret, frame = cap.read()
-                if not ret or frame is None or frame.size == 0:
-                    consecutive_cam_failures += 1
-                    if consecutive_cam_failures > 20:
+            if camera_online and cap is not None:
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    failures += 1
+                    if failures > 20:
                         camera_online = False
-                        print("Camera feed lost. Press 'R' to reconnect.")
+                        print("Camera feed lost. Press R to reconnect.")
+                    time.sleep(0.002)
                     continue
-                consecutive_cam_failures = 0
+                failures = 0
                 if not args.no_flip:
                     frame = cv2.flip(frame, 1)
             else:
-                # Generate clean synthetic background
-                frame = np.full((canvas.height, canvas.width, 3), (30, 30, 35), dtype=np.uint8)
-                if args.demo:
-                    cv2.putText(frame, "3D HAND SIMULATION DEMO (Continuous XYZ Rotation)", (40, 75),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 240, 255), 2)
+                frame = background.copy()
 
-            # Ensure proper frame dimensions match canvas
-            fh, fw, _ = frame.shape
-            if (fw, fh) != (canvas.width, canvas.height):
-                canvas.width, canvas.height = fw, fh
-                ui.width, ui.height = fw, fh
+            display = app.step(frame, now, fps=fps)
+            if not (camera_online or args.demo or args.synthetic):
+                draw_camera_offline(display, "Webcam device offline or permission required")
 
-            # Detect hands in 3D
-            if args.demo:
-                pose = generate_simulated_hand_pose(t_now, canvas.width, canvas.height)
-                poses = [pose]
-            else:
-                poses = detector.process(frame)
-                pose = poses[0] if poses else None
-
-            # Track 3D pinch
-            state, cursor_xy, progress = tracker.update(pose, timestamp=t_now)
-
-            # Process virtual toolbar button hits
-            toolbar_clicked = False
-            if cursor_xy is not None:
-                toolbar_clicked = ui.check_toolbar_interaction(cursor_xy, state, canvas)
-
-            # Handle drawing stroke lifecycle if not interacting with top toolbar
-            if not toolbar_clicked and cursor_xy is not None:
-                force_eraser = getattr(tracker, "is_eraser_gesture", False)
-                if state == PinchState.PINCH_START:
-                    canvas.start_stroke(cursor_xy, force_eraser=force_eraser)
-                elif state == PinchState.PINCHING:
-                    canvas.continue_stroke(cursor_xy)
-                elif state == PinchState.PINCH_STOP:
-                    canvas.end_stroke()
-            elif state == PinchState.PINCH_STOP or cursor_xy is None:
-                canvas.end_stroke()
-
-            # Render canvas composite
-            display_frame = canvas.render(frame)
-
-            # Draw HUD Overlays
-            if ui.show_hud:
-                ui.draw_toolbar(display_frame, canvas)
-                ui.draw_bottom_bar(display_frame, fps, canvas)
-
-                if not camera_online and not args.demo and not args.synthetic:
-                    ui.draw_camera_error_card(display_frame, "Webcam device offline or permission required")
-
-                if pose is not None:
-                    ui.draw_skeleton(display_frame, pose)
-                    ui.draw_3d_orientation_widget(display_frame, pose)
-                    ui.draw_pinch_meter(display_frame, tracker, pose, canvas)
-
-                ui.draw_cursor(display_frame, cursor_xy, tracker, canvas, pose)
-                ui.draw_help_dialog(display_frame)
-
-            # Display window or save frames
             if args.save_frames > 0:
-                out_path = f"test_frame_{saved_count:02d}.png"
-                cv2.imwrite(out_path, display_frame)
-                saved_count += 1
-                if saved_count >= args.save_frames:
-                    print(f"Saved {saved_count} test frames. Exiting headless run.")
+                cv2.imwrite(f"test_frame_{saved:02d}.png", display)
+                saved += 1
+                if saved >= args.save_frames:
+                    print(f"Saved {saved} test frames. Exiting headless run.")
                     break
+                if headless:
+                    continue
 
-            try:
-                cv2.imshow(window_name, display_frame)
-            except Exception:
-                # Running headless without display server
-                pass
-
-            # Handle Keyboard Input
+            cv2.imshow(WINDOW_NAME, display)
             key = cv2.waitKey(1) & 0xFF
-            if key in [27, ord('q'), ord('Q')]:  # ESC or Q
-                print("Quit key pressed.")
+            if key in (27, ord("q"), ord("Q")):
                 break
-            elif key in [ord('r'), ord('R')]:
+            if key in (ord("r"), ord("R")):
                 print("Retrying camera connection...")
                 if cap is not None:
                     cap.release()
-                cap, actual_idx, actual_w, actual_h = init_camera(args.camera, args.width, args.height, target_fps=args.fps)
-                if cap is not None:
-                    camera_online = True
-                    consecutive_cam_failures = 0
-                    canvas.width = actual_w
-                    canvas.height = actual_h
-                    ui.width = actual_w
-                    ui.height = actual_h
-                    ui._init_toolbar()
-                    print(f"Camera reconnected on index {actual_idx} ({actual_w}x{actual_h})!")
+                cap, idx, cam_w, cam_h = init_camera(args.camera, args.width, args.height, args.fps)
+                camera_online = cap is not None
+                failures = 0
+                if camera_online:
+                    print(f"Camera reconnected on index {idx} ({cam_w}x{cam_h})")
                 else:
                     print("Camera connection retry failed. Check permissions.")
-            elif key in [ord('c'), ord('C')]:
-                canvas.clear()
-            elif key in [ord('z'), ord('Z')]:
-                canvas.undo()
-            elif key in [ord('e'), ord('E')]:
-                canvas.toggle_eraser()
-                status = "ERASER ACTIVE (Press 'E' or '1'-'7' to switch back)" if canvas.is_eraser else f"PEN ACTIVE (Color: {canvas.current_color_name.upper()})"
-                print(f"[TOOL] {status}")
-            elif key in [ord('t'), ord('T')]:
-                canvas.toggle_mode()
-            elif key in [ord('k'), ord('K')]:
-                ui.show_skeleton = not ui.show_skeleton
-            elif key in [ord('h'), ord('H')]:
-                ui.show_help = not ui.show_help
-            elif key in [ord('+'), ord('=')]:
-                canvas.set_brush_size(canvas.brush_size + 2)
-            elif key in [ord('-'), ord('_')]:
-                canvas.set_brush_size(canvas.brush_size - 2)
-            elif key in [ord('s'), ord('S')]:
-                saved_file = canvas.save()
-                print(f"Artwork saved to: {saved_file}")
-            elif key == ord('1'):
-                canvas.set_color("cyan")
-            elif key == ord('2'):
-                canvas.set_color("green")
-            elif key == ord('3'):
-                canvas.set_color("yellow")
-            elif key == ord('4'):
-                canvas.set_color("magenta")
-            elif key == ord('5'):
-                canvas.set_color("red")
-            elif key == ord('6'):
-                canvas.set_color("blue")
-            elif key == ord('7'):
-                canvas.set_color("white")
-
-            frame_count += 1
-
+            elif key != 255:
+                app.handle_key(key, now)
+            if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                break
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
-    except Exception as e:
+    except Exception as exc:
         import traceback
-        print(f"\n[ERROR] An unexpected error occurred: {e}")
+
+        print(f"\n[ERROR] Unexpected error: {exc}")
         traceback.print_exc()
+        exit_code = 1
     finally:
         if cap is not None:
             cap.release()
-        detector.close()
-        try:
-            cv2.destroyAllWindows()
-        except Exception:
-            pass
+        app.close()
+        if not headless:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
         print("Application finished cleanly.")
-        os._exit(0)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    os.environ.setdefault("MPLCONFIGDIR", os.path.join(os.path.expanduser("~"), ".cache", "mpl"))
+    sys.exit(main())
