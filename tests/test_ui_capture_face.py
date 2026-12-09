@@ -10,6 +10,8 @@ Hold-to-Snap ring, Predict-vs-Measured debug overlay, capture feedback.
 roll rotation, border-safe compositing, OpenCV vector fallback.
 [T21] FaceEmojiEngine: blendshape -> emoji mapper, eye geometry, frame-skip
 budget, graceful degradation without the model, plus end-to-end Dev 4 checks.
+[T19] run.py integration: AirBlackboardApp frame step, tool dispatch, hotkeys,
+Clean Capture before HUD, headless --demo / --synthetic runs.
 
 All timing APIs take an explicit `now` / `timestamp` (seconds) so tests are fully
 deterministic and nothing ever sleeps.
@@ -1614,3 +1616,293 @@ def test_toolbar_key_buttons_fire_by_dwell_and_by_pinch(key) -> None:
 
     tb = AirToolbar(1280, 720)
     assert tb.update(pt, PinchState.PINCH_START, 5.0) == expected
+
+
+# ===========================================================================
+# [T19] run.py integration (AirBlackboardApp, headless, no camera / model)
+# ===========================================================================
+
+import run as run_module
+from run import AirBlackboardApp
+
+AW, AH = 640, 480
+START, PINCHING, STOP = PinchState.PINCH_START, PinchState.PINCHING, PinchState.PINCH_STOP
+
+
+class _ScriptedPipeline:
+    """Stands in for TrackingPipeline: returns queued HandTrackingFrames."""
+
+    def __init__(self) -> None:
+        self.queue = []
+        self.mode = TrackerMode.KALMAN
+        self.modes = []
+        self.closed = False
+
+    def push(self, pinch, xy, dwell=0.0, status=TrackingStatus.MEASURED):
+        self.queue.append((pinch, xy, dwell, status))
+
+    def process(self, frame_bgr, timestamp):
+        pinch, xy, dwell, status = self.queue.pop(0) if self.queue else (HOVER, None, 0.0, TrackingStatus.LOST)
+        return HandTrackingFrame(
+            timestamp=timestamp, pose=None, pinch_state=pinch, cursor_xy=xy,
+            pinch_progress=1.0 if pinch in (START, PINCHING) else 0.0, is_eraser_gesture=False,
+            tracking_status=status, tracker_mode=self.mode, dwell_duration_sec=dwell,
+        )
+
+    def set_mode(self, mode):
+        self.modes.append(mode)
+        self.mode = mode
+
+    def close(self):
+        self.closed = True
+
+
+class _AppHarness:
+    def __init__(self, tmp_path, **kwargs) -> None:
+        self.pipe = _ScriptedPipeline()
+        self.app = AirBlackboardApp(AW, AH, self.pipe, output_dir=str(tmp_path), **kwargs)
+        self.t = 10.0
+        yy, xx = np.mgrid[0:AH, 0:AW]
+        self.camera = np.dstack([xx % 200 + 20, yy % 200 + 20, np.full_like(xx, 60)]).astype(np.uint8)
+
+    def step(self, pinch=HOVER, xy=None, dwell=0.0, status=TrackingStatus.MEASURED):
+        self.pipe.push(pinch, xy, dwell, status)
+        self.t += 1 / 30
+        return self.app.step(self.camera.copy(), self.t)
+
+    def stroke(self, points, dwell_at_end=0.0, hold_frames=0):
+        self.step(START, points[0])
+        for p in points[1:]:
+            self.step(PINCHING, p)
+        for i in range(hold_frames):
+            self.step(PINCHING, points[-1], dwell=dwell_at_end * (i + 1) / hold_frames)
+        self.step(STOP, points[-1])
+
+    def key(self, ch):
+        return self.app.handle_key(ord(ch), self.t)
+
+
+def _line(x0, y0, x1, y1, n=20):
+    return [(x0 + (x1 - x0) * i / (n - 1), y0 + (y1 - y0) * i / (n - 1)) for i in range(n)]
+
+
+def _circle(cx, cy, r, n=48):
+    return [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
+
+
+def test_run_py_has_no_legacy_imports() -> None:
+    tree = ast.parse(inspect.getsource(run_module))
+    modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+    modules |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert not any("legacy" in m for m in modules), modules
+
+
+def test_pen_stroke_commits_and_undo_redo_keys(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_line(100, 300, 500, 320))
+    scene = h.app.scene
+    assert len(scene.elements) == 1 and scene.can_undo
+    assert h.key("z") and len(scene.elements) == 0
+    assert h.key("y") and len(scene.elements) == 1
+    assert h.key("c") and len(scene.elements) == 0
+
+
+def test_stroke_uses_active_colour_and_size(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.key("5")  # red
+    h.key("+")
+    h.stroke(_line(100, 300, 500, 300))
+    el = h.app.scene.elements[0]
+    assert el.color_bgr == PALETTE_RED and el.thickness == 7
+
+
+PALETTE_RED = tuple(__import__("src.contracts", fromlist=["PALETTE"]).PALETTE["red"])
+
+
+def test_pinch_on_toolbar_triggers_action_not_stroke(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    tb = h.app.toolbar
+    x1, y1, x2, y2 = tb.button("color_green").rect
+    pt = ((x1 + x2) / 2, (y1 + y2) / 2)
+    h.step(START, pt)
+    h.step(PINCHING, pt)
+    h.step(STOP, pt)
+    assert h.app.color_name == "green"
+    assert h.app.scene.elements == []
+
+
+def test_stroke_ends_when_hand_is_lost_or_enters_toolbar(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    for p in _line(100, 300, 400, 300):
+        h.step(START if p[0] == 100 else PINCHING, p)
+    h.step(PINCHING, None, status=TrackingStatus.LOST)
+    assert len(h.app.scene.elements) == 1
+    h.step(START, (100, 400))
+    h.step(PINCHING, (200, 400))
+    h.step(PINCHING, (200, 10))  # dragged up into the toolbar band
+    assert len(h.app.scene.elements) == 2
+    h.step(PINCHING, (300, 400))  # coming back out while still pinched: no new stroke
+    h.step(STOP, (300, 400))
+    assert len(h.app.scene.elements) == 2
+
+
+def test_eraser_removes_ink_with_single_undo(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_line(100, 300, 500, 300))
+    assert h.key("e") and h.app.active_tool is ToolType.ERASER
+    h.stroke(_line(80, 250, 80, 350) + _line(80, 300, 560, 300))
+    assert h.app.scene.elements == []
+    h.key("z")
+    assert len(h.app.scene.elements) == 1  # the whole erase drag is one undo step
+    assert h.key("e") and h.app.active_tool is ToolType.PEN
+
+
+def test_eraser_size_keys(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.key("e")
+    before = h.app.eraser_size
+    h.key("+")
+    assert h.app.eraser_size > before and h.app.brush_size == 5
+
+
+def test_lasso_selects_ink(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_line(250, 300, 350, 300))
+    assert h.key("l") and h.app.active_tool is ToolType.LASSO
+    h.stroke(_circle(300, 300, 120))
+    h.step(HOVER, (300, 300))
+    box = h.app.scene.selection_box
+    assert box is not None and box.element_ids
+    assert h.app.snapshot(h.t).selection_box is box
+    assert h.key("l") and h.app.active_tool is ToolType.PEN
+    assert h.app.scene.selection_box is None
+
+
+def test_hold_to_snap_replaces_stroke_with_shape(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_circle(320, 260, 110), dwell_at_end=0.8, hold_frames=8)
+    elements = h.app.scene.elements
+    assert len(elements) == 1
+    assert type(elements[0]).__name__ == "ShapeElement"
+
+
+def test_auto_shape_toggle_disables_snap(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    assert h.key("a") and h.app.auto_shape is False
+    h.stroke(_circle(320, 260, 110), dwell_at_end=0.8, hold_frames=8)
+    assert type(h.app.scene.elements[0]).__name__ == "StrokeElement"
+
+
+def test_hotkeys_cycle_modes_and_toggles(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    app = h.app
+    h.key("m")
+    h.key("m")
+    assert h.pipe.modes == [TrackerMode.ONE_EURO, TrackerMode.RAW]
+    assert app.snapshot(h.t).tracker_mode is TrackerMode.RAW
+    h.key("m")
+    assert app.tracker_mode is TrackerMode.KALMAN
+    assert [app.canvas_mode] + [h.key("t") and app.canvas_mode for _ in range(3)] == [
+        CanvasMode.OVERLAY, CanvasMode.SPLIT, CanvasMode.FULL_CANVAS, CanvasMode.OVERLAY]
+    h.key("d")
+    assert app.show_debug and app.snapshot(h.t).show_debug_overlay
+    h.key("h")
+    assert app.hud.show_help
+    h.key("k")
+    assert app.hud.show_skeleton is False
+    for i, name in enumerate(COLOR_ORDER):
+        h.key(str(i + 1))
+        assert app.color_name == name
+    assert h.key("x") is False
+
+
+def test_toolbar_save_counts_down_and_key_s_is_instant(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.app.apply_action(UIAction(UIActionType.CAPTURE_SAVE), h.t)
+    assert h.app.snapshot(h.t).countdown_remaining_sec == pytest.approx(3.0)
+    h.app.capture.cancel()
+    h.key("s")
+    h.step()
+    assert h.app.last_capture_path and os.path.isfile(h.app.last_capture_path)
+
+
+def test_capture_is_clean_while_display_has_hud(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_line(100, 300, 500, 300))
+    h.key("d")
+    h.key("s")
+    display = h.step(HOVER, (320, 200))
+    saved = cv2.imread(h.app.last_capture_path, cv2.IMREAD_UNCHANGED)
+    assert saved.shape == (AH, AW, 3)
+    band = h.app.toolbar.toolbar_rect[3]
+    assert np.array_equal(saved[:band], h.camera[:band])          # no toolbar
+    assert np.array_equal(saved[-32:], h.camera[-32:])            # no HUD status bar
+    assert not np.array_equal(display[:band], h.camera[:band])    # ...but the display has them
+    assert tuple(saved[300, 300]) == PALETTE_CYAN                  # ink is in the capture
+    assert h.app.snapshot(h.t).toast_message.startswith("Saved")
+
+
+PALETTE_CYAN = tuple(__import__("src.contracts", fromlist=["PALETTE"]).PALETTE["cyan"])
+
+
+class _FakeFaceEngine:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.processed = 0
+        self.closed = False
+
+    def process(self, frame, ts):
+        self.processed += 1
+        return FaceEmojiState(detected=True, center_xy=(500.0, 250.0), face_size_px=80.0,
+                              expression="smile", emoji_char=EXPRESSION_EMOJI["smile"])
+
+    def render(self, frame, state):
+        cv2.circle(frame, (500, 250), 30, (0, 0, 255) + ((255,) if frame.shape[2] == 4 else ()), -1)
+        return frame
+
+    def close(self):
+        self.closed = True
+
+
+def test_face_emoji_toggle_lazy_engine_and_capture_layer(tmp_path) -> None:
+    created = []
+
+    def factory():
+        created.append(_FakeFaceEngine())
+        return created[-1]
+
+    h = _AppHarness(tmp_path, face_engine_factory=factory)
+    h.step()
+    assert created == []  # no model loaded until the user enables it
+    h.key("f")
+    assert h.app.face_enabled and len(created) == 1
+    h.key("s")
+    h.step()
+    for _ in range(15):  # let the 0.4 s shutter flash fade
+        display = h.step()
+    assert tuple(display[250, 500]) == (0, 0, 255)
+    saved = cv2.imread(h.app.last_capture_path)
+    assert tuple(saved[250, 500]) == (0, 0, 255)  # emoji layer goes into Clean Capture
+    h.key("f")
+    assert not h.app.face_enabled
+    h.app.close()
+    assert created[0].closed and h.pipe.closed
+
+
+def test_face_toggle_without_model_stays_off_with_toast(tmp_path) -> None:
+    h = _AppHarness(tmp_path, face_engine_factory=lambda: FaceEmojiEngine(model_path="missing/face.task"))
+    h.key("f")
+    assert h.app.face_enabled is False
+    assert "setup_models.py --with-face" in h.app.snapshot(h.t).toast_message
+    h.step()  # keeps running
+
+
+@pytest.mark.parametrize("mode", ["--demo", "--synthetic"])
+def test_headless_main_runs_and_saves_frames(tmp_path, monkeypatch, mode) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert run_module.main([mode, "--save-frames", "3", "--width", "640", "--height", "360",
+                            "--output-dir", str(tmp_path / "caps")]) == 0
+    frames = sorted(tmp_path.glob("test_frame_*.png"))
+    assert len(frames) == 3
+    assert cv2.imread(str(frames[0])).shape == (360, 640, 3)
