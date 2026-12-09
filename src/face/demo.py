@@ -17,6 +17,7 @@ import time
 import cv2
 
 from src.face.emoji_renderer import PillowEmojiRenderer
+import src.face.face_emoji as face_module
 from src.face.face_emoji import FaceEmojiEngine
 
 WINDOW = "Face Emoji sandbox"
@@ -62,6 +63,13 @@ def main() -> None:
                      f"  size {state.face_size_px:.0f}px") if state.detected else "no face",
                     "renderer: " + (renderer.font_path or "OpenCV fallback"),
                 ]
+                clf = engine.classifier
+                if clf is not None and clf.enabled:
+                    p = engine._sad_prob
+                    lines.append("sad CNN: P(sad) " + (f"{p:.2f}" if p is not None else "-")
+                                 + f"  (sad if > {face_module.SAD_PROB_MIN})")
+                else:
+                    lines.append("sad CNN: off" + (f" - {clf.disabled_reason}" if clf else ""))
                 if not engine.enabled:
                     lines = [engine.disabled_reason or "disabled"] + lines
                 for i, text in enumerate(lines):

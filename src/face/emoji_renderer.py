@@ -60,6 +60,7 @@ FALLBACK_EXPRESSIONS: Dict[str, str] = {
     "\U0001F62E": "surprise",  # face with open mouth
     "\U0001F609": "wink",
     "\U0001F620": "angry",
+    "\U0001F622": "sad",       # crying face
     "\U0001F617": "kiss",
     "\U0001F642": "neutral",   # slightly smiling face
 }
@@ -155,6 +156,7 @@ _FACE_ANGRY = (40, 110, 245)
 _EDGE = (0, 140, 210)
 _FEATURE = (35, 35, 45)
 _MOUTH = (40, 40, 150)
+_TEAR = (235, 170, 60)
 
 
 def draw_fallback_face(expression: str, side: int) -> np.ndarray:
@@ -192,6 +194,14 @@ def draw_fallback_face(expression: str, side: int) -> np.ndarray:
         cv2.line(img, P(0.24, 0.25), P(0.42, 0.32), col(_FEATURE), L(0.035), cv2.LINE_AA)
         cv2.line(img, P(0.76, 0.25), P(0.58, 0.32), col(_FEATURE), L(0.035), cv2.LINE_AA)
         cv2.ellipse(img, P(0.5, 0.78), (L(0.17), L(0.09)), 0, 200, 340, col(_FEATURE), L(0.035), cv2.LINE_AA)
+    elif expression == "sad":  # inner brows raised, frown, one tear
+        cv2.line(img, P(0.25, 0.30), P(0.42, 0.24), col(_FEATURE), L(0.03), cv2.LINE_AA)
+        cv2.line(img, P(0.75, 0.30), P(0.58, 0.24), col(_FEATURE), L(0.03), cv2.LINE_AA)
+        cv2.ellipse(img, P(0.5, 0.80), (L(0.16), L(0.09)), 0, 200, 340, col(_FEATURE), L(0.035), cv2.LINE_AA)
+        tx = 0.5 + eye_dx
+        cv2.ellipse(img, P(tx, 0.56), (L(0.04), L(0.06)), 0, 0, 360, col(_TEAR), -1, cv2.LINE_AA)
+        tip = np.array([P(tx - 0.038, 0.55), P(tx + 0.038, 0.55), P(tx, 0.46)], np.int32)
+        cv2.fillConvexPoly(img, tip, col(_TEAR), cv2.LINE_AA)
     elif expression == "smile":  # open grin
         cv2.ellipse(img, P(0.5, 0.58), (L(0.22), L(0.18)), 0, 0, 180, col(_MOUTH), -1, cv2.LINE_AA)
         cv2.line(img, P(0.28, 0.58), P(0.72, 0.58), col(_FEATURE), L(0.02), cv2.LINE_AA)
