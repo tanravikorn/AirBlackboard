@@ -26,6 +26,14 @@ Covers [T14] Statistical Noisy Dataset (>= 95% Accuracy) & Mouse Sandbox:
 - >= 70 randomized negative handwriting/scribble samples (S, M, W, figure-8, zig-zags, spirals, tiny dots)
   asserting false-positive rate <= 5%
 - Headless functional & CLI self-test coverage for `src/shapes/demo.py` (`python -m src.shapes.demo`)
+
+Covers [T15] SnapController (GoodNotes Hold-to-Snap & Live Drag-Resize):
+- Clean state transitions (`IDLE` -> `TRACKING_STROKE` -> `SNAPPED_ADJUSTING` -> `IDLE`)
+- 1-frame Hold-to-Snap trigger (`dwell_duration_sec >= 0.55 s`), `enabled=False`, and `ToolType.PEN` / eraser guards
+- Single-shot `ShapeType.NONE` evaluation lock (prevents repeated per-frame classification on scribbles)
+- Lossless live drag-resize before release (`LINE` start-pinned endpoint tracking; `CIRCLE`, `ELLIPSE`,
+  `TRIANGLE`, `RECTANGLE` center-pinned proportional scaling) + `SceneManagerProtocol` binding
+- Full `[T12]`–`[T15]` per-frame 60 FPS pipeline latency verification
 """
 
 from __future__ import annotations
@@ -34,13 +42,31 @@ import math
 import subprocess
 import sys
 import time
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pytest
 
-from src.contracts import ShapeFitResult, ShapeRecognizerProtocol, ShapeType
-from src.shapes import PreprocessedStroke, ShapeRecognizer, StrokePreprocessor, StrokeTopology
+from src.contracts import (
+    CanvasMode,
+    HandTrackingFrame,
+    PinchState,
+    SceneManagerProtocol,
+    ShapeFitResult,
+    ShapeRecognizerProtocol,
+    ShapeType,
+    ToolType,
+    TrackerMode,
+    TrackingStatus,
+)
+from src.shapes import (
+    PreprocessedStroke,
+    ShapeRecognizer,
+    SnapController,
+    SnapState,
+    StrokePreprocessor,
+    StrokeTopology,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1655,3 +1681,528 @@ def test_shapes_demo_sandbox_hold_snap_tuning_and_cli_self_test():
     )
     assert proc.returncode == 0, proc.stderr
     assert "[OK] ShapesDemoApp headless self-test passed" in proc.stdout
+
+
+# ===========================================================================
+# [T15] SnapController State Machine, Live Drag-Resize & E2E Latency Suite
+# ===========================================================================
+
+def _make_tracking_frame(
+    pinch_state: PinchState,
+    cursor_xy: Optional[Tuple[float, float]],
+    *,
+    timestamp: float = 1.0,
+    dwell_duration_sec: float = 0.0,
+    is_eraser_gesture: bool = False,
+    tracking_status: TrackingStatus = TrackingStatus.MEASURED,
+) -> HandTrackingFrame:
+    """Build a synthetic `HandTrackingFrame` for deterministic `SnapController` unit tests."""
+    return HandTrackingFrame(
+        timestamp=timestamp,
+        pose=None,
+        pinch_state=pinch_state,
+        cursor_xy=cursor_xy,
+        pinch_progress=0.95 if pinch_state in (PinchState.PINCH_START, PinchState.PINCHING) else 0.0,
+        is_eraser_gesture=is_eraser_gesture,
+        tracking_status=tracking_status,
+        tracker_mode=TrackerMode.KALMAN,
+        dwell_duration_sec=dwell_duration_sec,
+    )
+
+
+class _MockSceneManager:
+    """Contract-faithful `SceneManagerProtocol` stub recording live shape previews & finalization."""
+
+    def __init__(self, width: int = 1280, height: int = 720) -> None:
+        self.width: int = width
+        self.height: int = height
+        self.replaced_fits: List[ShapeFitResult] = []
+        self.committed_shape: Optional[ShapeFitResult] = None
+        self.preview_shape: Optional[ShapeFitResult] = None
+        self.end_stroke_calls: int = 0
+
+    def start_stroke(
+        self,
+        pt: Tuple[float, float],
+        color_bgr: Tuple[int, int, int],
+        thickness: int,
+    ) -> None:
+        self.preview_shape = None
+
+    def continue_stroke(self, pt: Tuple[float, float]) -> None:
+        pass
+
+    def end_stroke(self) -> None:
+        self.end_stroke_calls += 1
+        if self.preview_shape is not None:
+            self.committed_shape = self.preview_shape
+            self.preview_shape = None
+
+    def erase_at(self, pt: Tuple[float, float], radius: float) -> bool:
+        return False
+
+    def replace_active_with_shape(self, fit: ShapeFitResult) -> bool:
+        if not fit.is_valid:
+            return False
+        self.replaced_fits.append(fit)
+        self.preview_shape = fit
+        return True
+
+    def undo(self) -> bool:
+        return False
+
+    def redo(self) -> bool:
+        return False
+
+    def clear(self) -> None:
+        self.replaced_fits.clear()
+        self.preview_shape = None
+        self.committed_shape = None
+
+    def render_drawing_layer(self) -> np.ndarray:
+        return np.zeros((self.height, self.width, 4), dtype=np.uint8)
+
+    def compose(self, camera_bgr: np.ndarray, mode: CanvasMode) -> np.ndarray:
+        return camera_bgr.copy()
+
+
+class _CountingRecognizer:
+    """Spy wrapper around `ShapeRecognizer` counting `.recognize()` invocations."""
+
+    def __init__(self) -> None:
+        self.inner = ShapeRecognizer()
+        self.call_count: int = 0
+
+    def recognize(self, points: List[Tuple[float, float]]) -> ShapeFitResult:
+        self.call_count += 1
+        return self.inner.recognize(points)
+
+
+def test_snap_controller_config_validation_and_lazy_import_safety():
+    """Verify SnapController validates parameters, defaults to IDLE, and preserves lazy cv2 loading."""
+    # Importing SnapController & SnapState without instantiating default recognizer must not force cv2
+    code = (
+        "import sys; "
+        "from src.shapes import SnapController, SnapState, StrokePreprocessor; "
+        "assert 'cv2' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    ctrl = SnapController()
+    assert ctrl.state == SnapState.IDLE
+    assert ctrl.enabled is True
+    assert ctrl.is_snapped is False
+    assert ctrl.stroke_evaluated is False
+    assert ctrl.active_fit is None
+    assert ctrl.stroke_points == []
+
+    with pytest.raises(ValueError):
+        SnapController(hold_threshold_sec=0.0)
+    with pytest.raises(ValueError):
+        SnapController(hold_threshold_sec=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SnapController(drag_deadzone_px=-1.0)
+    with pytest.raises(ValueError):
+        SnapController(min_scale=2.0, max_scale=1.0)
+    with pytest.raises(ValueError):
+        SnapController(min_line_length_px=0.0)
+    with pytest.raises(ValueError):
+        SnapController(max_stroke_points=8)
+    with pytest.raises(TypeError):
+        SnapController(recognizer=object())  # type: ignore[arg-type]
+
+
+def test_snap_controller_full_lifecycle_and_1_frame_hold_trigger():
+    """Verify IDLE -> TRACKING_STROKE -> SNAPPED_ADJUSTING (within 1 frame at >=0.55s) -> IDLE."""
+    ctrl = SnapController(hold_threshold_sec=0.55)
+    scene = _MockSceneManager()
+    assert isinstance(scene, SceneManagerProtocol)
+
+    circle_pts = _make_circle(center=(400.0, 320.0), radius=100.0, n=72)
+
+    # 1. HOVER keeps state in IDLE
+    assert ctrl.update(_make_tracking_frame(PinchState.HOVER, (500.0, 320.0)), scene=scene) is None
+    assert ctrl.state == SnapState.IDLE
+
+    # 2. PINCH_START transitions IDLE -> TRACKING_STROKE
+    p0 = (float(circle_pts[0, 0]), float(circle_pts[0, 1]))
+    assert ctrl.update(_make_tracking_frame(PinchState.PINCH_START, p0, timestamp=1.0), scene=scene) is None
+    assert ctrl.state == SnapState.TRACKING_STROKE
+    assert not ctrl.is_snapped
+
+    # 3. Draw circle points while dwell < 0.55 s -> stays TRACKING_STROKE
+    t = 1.0
+    for x, y in circle_pts[1:]:
+        t += 0.016
+        res = ctrl.update(
+            _make_tracking_frame(PinchState.PINCHING, (float(x), float(y)), timestamp=t, dwell_duration_sec=0.10),
+            scene=scene,
+        )
+        assert res is None
+        assert ctrl.state == SnapState.TRACKING_STROKE
+
+    # Still below 0.55 s threshold (0.54 s) -> no snap yet
+    end_xy = (float(circle_pts[-1, 0]), float(circle_pts[-1, 1]))
+    assert (
+        ctrl.update(
+            _make_tracking_frame(PinchState.PINCHING, end_xy, timestamp=t + 0.44, dwell_duration_sec=0.54),
+            scene=scene,
+        )
+        is None
+    )
+    assert ctrl.state == SnapState.TRACKING_STROKE
+
+    # 4. Exact threshold reached (0.55 s) -> snaps cleanly within 1 single frame!
+    snapped_fit = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, end_xy, timestamp=t + 0.46, dwell_duration_sec=0.55),
+        scene=scene,
+    )
+    assert snapped_fit is not None and snapped_fit.is_valid
+    assert snapped_fit.shape_type == ShapeType.CIRCLE
+    assert ctrl.state == SnapState.SNAPPED_ADJUSTING
+    assert ctrl.is_snapped is True
+    assert ctrl.stroke_evaluated is True
+    assert len(scene.replaced_fits) == 1
+    assert scene.preview_shape == snapped_fit
+
+    # 5. PINCH_STOP finalizes ShapeElement in SceneManager and resets to IDLE
+    assert (
+        ctrl.update(
+            _make_tracking_frame(PinchState.PINCH_STOP, end_xy, timestamp=t + 0.50),
+            scene=scene,
+        )
+        is None
+    )
+    assert ctrl.state == SnapState.IDLE
+    assert ctrl.is_snapped is False
+    assert ctrl.active_fit is None
+    assert ctrl.stroke_points == []
+    assert scene.end_stroke_calls == 1
+    assert scene.committed_shape is not None
+    assert scene.committed_shape.shape_type == ShapeType.CIRCLE
+
+
+def test_snap_controller_disabled_and_non_pen_tools_block_snapping():
+    """Verify enabled=False, ERASER/LASSO tools, and instant eraser gestures never snap."""
+    spy = _CountingRecognizer()
+    ctrl = SnapController(recognizer=spy, hold_threshold_sec=0.55, enabled=False)
+    line_pts = _make_line((120.0, 240.0), (420.0, 240.0), n=45)
+
+    def feed_held_stroke(tool: ToolType, eraser_gesture: bool = False) -> Optional[ShapeFitResult]:
+        ctrl.update(
+            _make_tracking_frame(
+                PinchState.PINCH_START,
+                (float(line_pts[0, 0]), float(line_pts[0, 1])),
+                is_eraser_gesture=eraser_gesture,
+            ),
+            active_tool=tool,
+        )
+        for x, y in line_pts[1:]:
+            ctrl.update(
+                _make_tracking_frame(
+                    PinchState.PINCHING,
+                    (float(x), float(y)),
+                    dwell_duration_sec=0.0,
+                    is_eraser_gesture=eraser_gesture,
+                ),
+                active_tool=tool,
+            )
+        out = ctrl.update(
+            _make_tracking_frame(
+                PinchState.PINCHING,
+                (float(line_pts[-1, 0]), float(line_pts[-1, 1])),
+                dwell_duration_sec=0.80,
+                is_eraser_gesture=eraser_gesture,
+            ),
+            active_tool=tool,
+        )
+        ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, None), active_tool=tool)
+        return out
+
+    # 1. Disabled via enabled=False
+    assert feed_held_stroke(ToolType.PEN) is None
+    assert spy.call_count == 0
+    assert ctrl.state == SnapState.IDLE
+
+    # 2. Enabled=True, but active_tool is ERASER or LASSO, or thumb+middle eraser gesture active
+    ctrl.set_enabled(True)
+    assert ctrl.enabled is True
+    assert feed_held_stroke(ToolType.ERASER) is None
+    assert feed_held_stroke(ToolType.LASSO) is None
+    assert feed_held_stroke(ToolType.PEN, eraser_gesture=True) is None
+    assert spy.call_count == 0
+
+    # 3. Disabling mid-stroke / mid-SNAPPED_ADJUSTING immediately resets to IDLE
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(line_pts[0, 0]), float(line_pts[0, 1]))))
+    for x, y in line_pts[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y))))
+    fit = ctrl.update(
+        _make_tracking_frame(
+            PinchState.PINCHING,
+            (float(line_pts[-1, 0]), float(line_pts[-1, 1])),
+            dwell_duration_sec=0.60,
+        )
+    )
+    assert fit is not None and ctrl.state == SnapState.SNAPPED_ADJUSTING
+    ctrl.enabled = False
+    assert ctrl.state == SnapState.IDLE
+    assert ctrl.active_fit is None
+
+
+def test_snap_controller_single_shot_check_on_none_scribble():
+    """When recognize() returns ShapeType.NONE, stroke is marked checked and not re-evaluated per frame."""
+    spy = _CountingRecognizer()
+    ctrl = SnapController(recognizer=spy, hold_threshold_sec=0.55)
+
+    t_param = np.linspace(0.0, 1.0, 90)
+    s_curve = np.column_stack((300.0 + 70.0 * np.sin(2.0 * math.pi * t_param), 140.0 + 220.0 * t_param))
+
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(s_curve[0, 0]), float(s_curve[0, 1]))))
+    for x, y in s_curve[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y)), dwell_duration_sec=0.05))
+
+    end_pt = (float(s_curve[-1, 0]), float(s_curve[-1, 1]))
+    # Hold stationary across 25 consecutive frames >= 0.55 s
+    for step in range(25):
+        res = ctrl.update(
+            _make_tracking_frame(PinchState.PINCHING, end_pt, dwell_duration_sec=0.55 + 0.016 * step)
+        )
+        assert res is None
+        assert ctrl.state == SnapState.TRACKING_STROKE
+        assert ctrl.stroke_evaluated is True
+
+    # Must have evaluated ONLY ONCE across all 25 stationary frames!
+    assert spy.call_count == 1
+
+    # Release and draw a valid line -> must evaluate cleanly on the new stroke
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, end_pt))
+    assert ctrl.state == SnapState.IDLE
+    assert ctrl.stroke_evaluated is False
+
+    line = _make_line((100.0, 200.0), (380.0, 200.0), n=45)
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(line[0, 0]), float(line[0, 1]))))
+    for x, y in line[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y))))
+    snapped = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, (float(line[-1, 0]), float(line[-1, 1])), dwell_duration_sec=0.60)
+    )
+    assert snapped is not None and snapped.shape_type == ShapeType.LINE
+    assert spy.call_count == 2
+
+
+def test_snap_controller_live_drag_resize_line_and_all_closed_shapes():
+    """Verify start-pinned LINE drag and lossless center-pinned scaling for CIRCLE, ELLIPSE, TRIANGLE, RECTANGLE."""
+    ctrl = SnapController(hold_threshold_sec=0.55, drag_deadzone_px=4.0)
+
+    # 1. LINE: start vertex pinned, end vertex tracks cursor smoothly (with deadzone & min-length guard)
+    line_pts = _make_line((100.0, 200.0), (360.0, 204.0), n=45)  # < 6 deg -> snaps flat horizontal!
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(line_pts[0, 0]), float(line_pts[0, 1]))))
+    for x, y in line_pts[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y))))
+    snap_line = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, (360.0, 204.0), dwell_duration_sec=0.58)
+    )
+    assert snap_line is not None and snap_line.shape_type == ShapeType.LINE
+    assert snap_line.vertices is not None
+    v0_pinned = snap_line.vertices[0]
+    assert snap_line.vertices[0][1] == pytest.approx(snap_line.vertices[1][1], abs=1e-9)
+
+    # Micro-tremor inside 4 px deadzone keeps axis-snapped line locked
+    assert ctrl.update(_make_tracking_frame(PinchState.PINCHING, (361.5, 205.5), dwell_duration_sec=0.70)) is None
+
+    # Intentional drag to (480, 340) moves end vertex smoothly while pinning v0
+    drag_line = ctrl.update(_make_tracking_frame(PinchState.PINCHING, (480.0, 340.0), dwell_duration_sec=0.0))
+    assert drag_line is not None and drag_line.vertices is not None
+    assert drag_line.vertices[0] == pytest.approx(v0_pinned, abs=1e-9)
+    assert drag_line.vertices[1] == pytest.approx((480.0, 340.0), abs=1e-9)
+
+    # Dragging cursor right onto v0 clamps cleanly to min_line_length_px (>= 8 px)
+    clamp_line = ctrl.update(_make_tracking_frame(PinchState.PINCHING, v0_pinned, dwell_duration_sec=0.0))
+    assert clamp_line is not None and clamp_line.vertices is not None
+    clamped_len = math.hypot(
+        clamp_line.vertices[1][0] - clamp_line.vertices[0][0],
+        clamp_line.vertices[1][1] - clamp_line.vertices[0][1],
+    )
+    assert clamped_len == pytest.approx(ctrl.min_line_length_px, abs=1e-6)
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, v0_pinned))
+
+    # 2. Closed primitives: CIRCLE, ELLIPSE, TRIANGLE, RECTANGLE center-pinned proportional scaling
+    closed_cases = [
+        (ShapeType.CIRCLE, _make_circle(center=(400.0, 300.0), radius=90.0, n=80)),
+        (ShapeType.ELLIPSE, _make_ellipse(center=(400.0, 300.0), rx=140.0, ry=70.0, angle_deg=30.0, n=85)),
+        (ShapeType.TRIANGLE, _make_polygon([(310.0, 370.0), (490.0, 370.0), (400.0, 200.0)], points_per_edge=24)),
+        (ShapeType.RECTANGLE, _make_polygon([(300.0, 230.0), (500.0, 230.0), (500.0, 370.0), (300.0, 370.0)], points_per_edge=22)),
+    ]
+
+    for expected_type, pts in closed_cases:
+        raw_seq = [(float(x), float(y)) for x, y in pts]
+        end_xy = raw_seq[-1]
+        ctrl.update(_make_tracking_frame(PinchState.PINCH_START, raw_seq[0]))
+        base_fit = ctrl.update(
+            _make_tracking_frame(PinchState.PINCHING, end_xy, dwell_duration_sec=0.60),
+            raw_points=raw_seq,
+        )
+        assert base_fit is not None and base_fit.shape_type == expected_type
+
+        if expected_type in (ShapeType.CIRCLE, ShapeType.ELLIPSE):
+            assert base_fit.center is not None and base_fit.axes is not None
+            cx, cy = base_fit.center
+            r0 = math.hypot(end_xy[0] - cx, end_xy[1] - cy)
+            # Collapse cursor onto exact center -> clamps safely (> 0), then drag out to 1.6x r0 -> lossless 1.6x!
+            collapsed = ctrl.update(_make_tracking_frame(PinchState.PINCHING, (cx, cy)))
+            assert collapsed is not None and collapsed.axes is not None
+            assert collapsed.axes[0] >= 4.0 and collapsed.axes[1] >= 4.0
+
+            target_xy = (cx + 1.6 * r0, cy)
+            scaled = ctrl.update(_make_tracking_frame(PinchState.PINCHING, target_xy))
+            assert scaled is not None and scaled.center is not None and scaled.axes is not None
+            assert scaled.center == pytest.approx((cx, cy), abs=1e-9)
+            assert scaled.axes[0] == pytest.approx(1.6 * base_fit.axes[0], rel=1e-5)
+            assert scaled.axes[1] == pytest.approx(1.6 * base_fit.axes[1], rel=1e-5)
+            assert scaled.angle_deg == pytest.approx(base_fit.angle_deg, abs=1e-9)
+        else:
+            assert base_fit.vertices is not None
+            v_base = np.asarray(base_fit.vertices, dtype=np.float64)
+            cx, cy = float(v_base[:, 0].mean()), float(v_base[:, 1].mean())
+            r0 = math.hypot(end_xy[0] - cx, end_xy[1] - cy)
+            base_radii = np.hypot(v_base[:, 0] - cx, v_base[:, 1] - cy)
+
+            # Collapse through center and recover out to 1.5x r0 losslessly
+            collapsed = ctrl.update(_make_tracking_frame(PinchState.PINCHING, (cx, cy)))
+            assert collapsed is not None and collapsed.vertices is not None
+
+            scaled = ctrl.update(_make_tracking_frame(PinchState.PINCHING, (cx, cy - 1.5 * r0)))
+            assert scaled is not None and scaled.vertices is not None
+            v_scaled = np.asarray(scaled.vertices, dtype=np.float64)
+            assert float(v_scaled[:, 0].mean()) == pytest.approx(cx, abs=1e-6)
+            assert float(v_scaled[:, 1].mean()) == pytest.approx(cy, abs=1e-6)
+            scaled_radii = np.hypot(v_scaled[:, 0] - cx, v_scaled[:, 1] - cy)
+            np.testing.assert_allclose(scaled_radii, 1.5 * base_radii, rtol=1e-5)
+
+        ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, end_xy))
+        assert ctrl.state == SnapState.IDLE
+
+
+def test_snap_controller_coasting_resilience_and_scene_manager_lasso_integration():
+    """Verify COASTING occlusion resilience, LOST reset, and end-to-end SceneManager + Lasso compatibility."""
+    from src.scene.scene_manager import SceneManager
+
+    ctrl = SnapController(hold_threshold_sec=0.55)
+    scene = SceneManager(width=1280, height=720)
+
+    rect_pts = _make_polygon([(240.0, 200.0), (480.0, 200.0), (480.0, 380.0), (240.0, 380.0)], points_per_edge=18)
+    p0 = (float(rect_pts[0, 0]), float(rect_pts[0, 1]))
+    scene.start_stroke(p0, (255, 230, 0), 5)
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, p0), scene=scene)
+
+    for x, y in rect_pts[1:]:
+        pt = (float(x), float(y))
+        scene.continue_stroke(pt)
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, pt, dwell_duration_sec=0.05), scene=scene)
+
+    end_pt = (float(rect_pts[-1, 0]), float(rect_pts[-1, 1]))
+    snapped = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, end_pt, dwell_duration_sec=0.60),
+        scene=scene,
+    )
+    assert snapped is not None and snapped.shape_type == ShapeType.RECTANGLE
+    assert scene.preview_shape is not None
+
+    # Temporary COASTING frame with cursor_xy=None keeps SNAPPED_ADJUSTING alive
+    assert (
+        ctrl.update(
+            _make_tracking_frame(PinchState.PINCHING, None, tracking_status=TrackingStatus.COASTING),
+            scene=scene,
+        )
+        is None
+    )
+    assert ctrl.state == SnapState.SNAPPED_ADJUSTING
+
+    # Live resize out by +40 px before release
+    resized = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, (end_pt[0] - 40.0, end_pt[1] - 40.0)),
+        scene=scene,
+    )
+    assert resized is not None and resized.shape_type == ShapeType.RECTANGLE
+
+    # Release -> finalizes ShapeElement into scene.elements, immediately selectable via Lasso!
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, end_pt), scene=scene)
+    assert ctrl.state == SnapState.IDLE
+    assert len(scene.elements) == 1
+    assert scene.preview_shape is None
+
+    # Select finalized ShapeElement with a surrounding Lasso polygon
+    lasso_loop = [(160.0, 120.0), (560.0, 120.0), (560.0, 460.0), (160.0, 460.0)]
+    scene.handle_lasso(lasso_loop[0], PinchState.PINCH_START)
+    for lp in lasso_loop[1:]:
+        scene.handle_lasso(lp, PinchState.PINCHING)
+    box = scene.handle_lasso(lasso_loop[0], PinchState.PINCH_STOP)
+    assert box is not None and scene.elements[0].element_id in box.element_ids
+
+    # TrackingStatus.LOST during an active stroke resets cleanly to IDLE
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (100.0, 100.0)))
+    assert ctrl.state == SnapState.TRACKING_STROKE
+    ctrl.update(_make_tracking_frame(PinchState.PINCHING, None, tracking_status=TrackingStatus.LOST))
+    assert ctrl.state == SnapState.IDLE
+
+
+def test_t12_to_t15_end_to_end_60fps_pipeline_performance():
+    """Verify full [T12]->[T13]->[T15] per-frame latencies stay well within 60 FPS real-time budgets."""
+    ctrl = SnapController(hold_threshold_sec=0.55)
+    circle = _make_circle(center=(640.0, 360.0), radius=110.0, n=90)
+    draw_frames = [
+        _make_tracking_frame(PinchState.PINCHING, (float(x), float(y)), dwell_duration_sec=0.05)
+        for x, y in circle[1:]
+    ]
+    start_frame = _make_tracking_frame(PinchState.PINCH_START, (float(circle[0, 0]), float(circle[0, 1])))
+    snap_frame = _make_tracking_frame(
+        PinchState.PINCHING,
+        (float(circle[-1, 0]), float(circle[-1, 1])),
+        dwell_duration_sec=0.58,
+    )
+    resize_frames = [
+        _make_tracking_frame(PinchState.PINCHING, (750.0 + float(k) * 3.0, 360.0))
+        for k in range(1, 31)
+    ]
+    stop_frame = _make_tracking_frame(PinchState.PINCH_STOP, (840.0, 360.0))
+
+    # Warm-up cycle
+    ctrl.update(start_frame)
+    for f in draw_frames:
+        ctrl.update(f)
+    assert ctrl.update(snap_frame) is not None
+    for f in resize_frames:
+        ctrl.update(f)
+    ctrl.update(stop_frame)
+
+    iters = 80
+    track_ns = 0
+    snap_ns = 0
+    resize_ns = 0
+    for _ in range(iters):
+        t0 = time.perf_counter_ns()
+        ctrl.update(start_frame)
+        for f in draw_frames:
+            ctrl.update(f)
+        track_ns += time.perf_counter_ns() - t0
+
+        t1 = time.perf_counter_ns()
+        fit = ctrl.update(snap_frame)
+        snap_ns += time.perf_counter_ns() - t1
+        assert fit is not None and fit.shape_type == ShapeType.CIRCLE
+
+        t2 = time.perf_counter_ns()
+        for f in resize_frames:
+            ctrl.update(f)
+        resize_ns += time.perf_counter_ns() - t2
+
+        ctrl.update(stop_frame)
+
+    track_ms_per_frame = (track_ns / 1e6) / float(iters * (1 + len(draw_frames)))
+    snap_ms_per_trigger = (snap_ns / 1e6) / float(iters)
+    resize_ms_per_frame = (resize_ns / 1e6) / float(iters * len(resize_frames))
+
+    assert track_ms_per_frame < 0.05, f"TRACKING_STROKE per-frame overhead too high: {track_ms_per_frame:.4f} ms"
+    assert snap_ms_per_trigger < 2.0, f"Hold-to-Snap trigger frame too slow: {snap_ms_per_trigger:.4f} ms"
+    assert resize_ms_per_frame < 0.05, f"SNAPPED_ADJUSTING resize overhead too high: {resize_ms_per_frame:.4f} ms"
