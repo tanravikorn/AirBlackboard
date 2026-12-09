@@ -1,12 +1,25 @@
 """
-pipeline.py - Unified Predict-Correct Hand Tracking Pipeline, 3D Pinch & Dwell Timer.
+pipeline.py - Unified Predict-Correct Hand Tracking Pipeline, 1F/2F Gesture & Dwell Timer.
 
 Unifies raw MediaPipe hand detection (`RawHandDetector`), live-switchable landmark
 estimators (`TrackerMode.KALMAN`, `TrackerMode.ONE_EURO`, `TrackerMode.RAW`),
-rotation-invariant 3D metric pinch detection with Schmitt Trigger hysteresis
-(Draw + Thumb/Middle Instant Eraser), and the GoodNotes Hold-to-Snap stationary
-dwell timer into a single `TrackingPipeline` conforming strictly to
-`src.contracts.TrackingPipelineProtocol`.
+3D SO(3)- and scale-invariant 1-Finger Draw / 2-Finger Hover (`1F_2F`) gesture
+detection with Schmitt Trigger hysteresis and a dedicated scalar 1-Euro filter,
+and the GoodNotes Hold-to-Snap stationary dwell timer into a single
+`TrackingPipeline` conforming strictly to `src.contracts.TrackingPipelineProtocol`.
+
+Gesture contract (`1F_2F`)
+--------------------------
+- **1-Finger Draw (`PINCH_START` / `PINCHING`)**: Index finger extended
+  (`straightness >= index_enter_straightness`) AND middle finger curled
+  (`straightness <= middle_curl_enter`). Active cursor tracks `INDEX_TIP`
+  directly (zero Heisenberg pinch drift).
+- **2-Finger Hover / Rest (`HOVER` / `PINCH_STOP`)**: Middle finger extended
+  (`straightness >= middle_extend_exit`, e.g., 2-finger hover or open palm) OR
+  index finger curled (`straightness < index_exit_straightness`, e.g., fist).
+- **Eraser (`is_eraser_gesture`)**: Always `False` so relaxing into 2 fingers or
+  an open palm never triggers accidental erasing; users switch to Eraser via the
+  Air-Toolbar or `E` key.
 
 Design invariants
 -----------------
@@ -21,8 +34,8 @@ Units
 -----
 - `timestamp`, `dt`, `default_dt`, `max_dwell_dt`, `dwell_duration_sec`: seconds (s)
 - `cursor_xy`, `predicted_cursor_xy`, `measured_cursor_xy`, `dwell_radius_px`: pixels (px)
-- `pinch_dist_3d_m`, `pinch_enter_distance_m`, `pinch_exit_distance_m`, `ref_scale`: meters (m)
-- `pinch_ratio`, `pinch_enter_ratio`, `pinch_exit_ratio`, `pinch_progress`: dimensionless
+- `pinch_dist_3d_m`, `ref_scale`: meters (m) — 3D middle-finger chord ||MIDDLE_TIP - MIDDLE_MCP||
+- `pinch_ratio`, `pinch_progress`, `*_straightness`, `middle_*`: dimensionless in [0.0, 1.0]
 """
 
 from __future__ import annotations
@@ -37,17 +50,22 @@ import numpy as np
 
 from src.contracts import (
     HandTrackingFrame,
+    INDEX_DIP,
+    INDEX_MCP,
+    INDEX_PIP,
     INDEX_TIP,
+    MIDDLE_DIP,
+    MIDDLE_MCP,
+    MIDDLE_PIP,
     MIDDLE_TIP,
     PinchState,
-    THUMB_TIP,
     TrackerMode,
     TrackingStatus,
     clamp_unit,
 )
 from src.filters import OneEuroFilter
 
-from .kalman_estimator import KalmanConfig, KalmanLandmarkEstimator
+from .kalman_estimator import KalmanConfig, KalmanEstimate, KalmanLandmarkEstimator
 from .kinematics import Hand3DPose
 
 _NUM_LANDMARKS: int = 21
@@ -65,10 +83,9 @@ def _is_finite_number(value: Any) -> bool:
     )
 
 
-def _midpoint_xy(landmarks_pixel: np.ndarray, tip_idx: int) -> Tuple[float, float]:
-    """Compute overflow-safe 2D pixel midpoint between THUMB_TIP and `tip_idx`."""
-    mid = 0.5 * landmarks_pixel[THUMB_TIP] + 0.5 * landmarks_pixel[tip_idx]
-    return (float(mid[0]), float(mid[1]))
+def _index_tip_xy(landmarks_pixel: np.ndarray) -> Tuple[float, float]:
+    """Extract 2D pixel coordinates (px) of `INDEX_TIP` as the active stylus cursor."""
+    return (float(landmarks_pixel[INDEX_TIP, 0]), float(landmarks_pixel[INDEX_TIP, 1]))
 
 
 def _safe_dist_3d(a: np.ndarray, b: np.ndarray) -> float:
@@ -84,6 +101,31 @@ def _safe_dist_3d(a: np.ndarray, b: np.ndarray) -> float:
         return float(scale * math.sqrt(float(np.sum(scaled * scaled))))
 
 
+def _finger_straightness_3d(
+    world_3d: np.ndarray,
+    mcp: int,
+    pip: int,
+    dip: int,
+    tip: int,
+) -> Tuple[float, float]:
+    """
+    Compute `(chord_m, straightness)` for a 4-joint finger chain in 3D metric space.
+
+    `straightness = ||TIP - MCP|| / (||PIP - MCP|| + ||DIP - PIP|| + ||TIP - DIP||)`
+    lies strictly in `[0.0, 1.0]` and is 100% invariant to 3D translation, uniform
+    hand scaling, and arbitrary SO(3) 3D rotations (Pitch/Yaw/Roll).
+    """
+    seg1 = _safe_dist_3d(world_3d[mcp], world_3d[pip])
+    seg2 = _safe_dist_3d(world_3d[pip], world_3d[dip])
+    seg3 = _safe_dist_3d(world_3d[dip], world_3d[tip])
+    chord = _safe_dist_3d(world_3d[mcp], world_3d[tip])
+    with np.errstate(over="ignore", invalid="ignore"):
+        bone_sum = seg1 + seg2 + seg3
+    if not (math.isfinite(chord) and math.isfinite(bone_sum)) or bone_sum <= 1e-9:
+        return chord, 0.0
+    return chord, clamp_unit(chord / bone_sum)
+
+
 def _sanitize_metric(value: float) -> float:
     """Clamp non-negative scalar telemetry so HandTrackingFrame never leaks inf/NaN."""
     if math.isfinite(value):
@@ -95,8 +137,8 @@ def _sanitize_metric(value: float) -> float:
 class TrackingPipelineConfig:
     """
     Configuration for `TrackingPipeline` covering estimator mode, single-stage
-    `OneEuroFilter` tuning, 3D metric Schmitt-trigger pinch thresholds, and
-    GoodNotes Hold-to-Snap dwell timer bounds.
+    `OneEuroFilter` tuning, 3D SO(3)-invariant 1F/2F Schmitt-trigger thresholds,
+    and GoodNotes Hold-to-Snap dwell timer bounds.
     """
 
     # Active estimation backend (live-switchable via `set_mode`)
@@ -112,11 +154,23 @@ class TrackingPipelineConfig:
     one_euro_3d_beta: float = 15.0
     one_euro_3d_d_cutoff: float = 1.0
 
-    # 3D Metric Pinch + Schmitt Trigger Hysteresis thresholds
-    pinch_enter_distance_m: float = 0.030  # 3.0 cm
-    pinch_exit_distance_m: float = 0.042   # 4.2 cm
-    pinch_enter_ratio: float = 0.30        # 30% of anatomical palm scale
-    pinch_exit_ratio: float = 0.42         # 42% of anatomical palm scale
+    # 3D SO(3)- & scale-invariant 1F/2F Schmitt Trigger thresholds (straightness in (0, 1))
+    #   Enter DRAW (1-Finger) : index >= 0.78 AND middle <= 0.72
+    #   Exit to HOVER (2-Finger / Fist / Open Palm) : index < 0.68 OR middle >= 0.82
+    index_enter_straightness: float = 0.78
+    index_exit_straightness: float = 0.68
+    middle_curl_enter: float = 0.72
+    middle_extend_exit: float = 0.82
+
+    # Dedicated translation- & SO(3)-invariant scalar 1-Euro filter on [idx_str, mid_str]
+    # Tuned for dimensionless [0.0, 1.0] straightness speeds (~0..15 /s)
+    gesture_filter_min_cutoff: float = 2.0
+    gesture_filter_beta: float = 1.5
+    gesture_filter_d_cutoff: float = 1.0
+
+    # Configurable enter/release confirmation debounce (consecutive MEASURED frames)
+    gesture_enter_debounce_frames: int = 1
+    gesture_release_debounce_frames: int = 1
 
     # GoodNotes Hold-to-Snap stationary dwell timer
     dwell_radius_px: float = 10.0          # Maximum drift from stillness anchor (px)
@@ -139,15 +193,22 @@ class TrackingPipelineConfig:
                 f"kalman_config must be KalmanConfig or None, got {type(self.kalman_config).__name__}"
             )
 
+        for deb_name, deb_val in (
+            ("gesture_enter_debounce_frames", self.gesture_enter_debounce_frames),
+            ("gesture_release_debounce_frames", self.gesture_release_debounce_frames),
+        ):
+            if isinstance(deb_val, bool) or not isinstance(deb_val, int) or deb_val < 1:
+                raise ValueError(
+                    f"TrackingPipelineConfig.{deb_name} must be an int >= 1, got {deb_val!r}"
+                )
+
         positive_fields = (
             ("one_euro_2d_min_cutoff", self.one_euro_2d_min_cutoff),
             ("one_euro_2d_d_cutoff", self.one_euro_2d_d_cutoff),
             ("one_euro_3d_min_cutoff", self.one_euro_3d_min_cutoff),
             ("one_euro_3d_d_cutoff", self.one_euro_3d_d_cutoff),
-            ("pinch_enter_distance_m", self.pinch_enter_distance_m),
-            ("pinch_exit_distance_m", self.pinch_exit_distance_m),
-            ("pinch_enter_ratio", self.pinch_enter_ratio),
-            ("pinch_exit_ratio", self.pinch_exit_ratio),
+            ("gesture_filter_min_cutoff", self.gesture_filter_min_cutoff),
+            ("gesture_filter_d_cutoff", self.gesture_filter_d_cutoff),
             ("dwell_radius_px", self.dwell_radius_px),
             ("max_dwell_dt", self.max_dwell_dt),
             ("default_dt", self.default_dt),
@@ -161,6 +222,7 @@ class TrackingPipelineConfig:
         non_negative_fields = (
             ("one_euro_2d_beta", self.one_euro_2d_beta),
             ("one_euro_3d_beta", self.one_euro_3d_beta),
+            ("gesture_filter_beta", self.gesture_filter_beta),
         )
         for name, val in non_negative_fields:
             if not _is_finite_number(val) or float(val) < 0.0:
@@ -168,15 +230,27 @@ class TrackingPipelineConfig:
                     f"TrackingPipelineConfig.{name} must be a finite number >= 0, got {val!r}"
                 )
 
-        if self.pinch_enter_distance_m >= self.pinch_exit_distance_m:
+        unit_open_fields = (
+            ("index_enter_straightness", self.index_enter_straightness),
+            ("index_exit_straightness", self.index_exit_straightness),
+            ("middle_curl_enter", self.middle_curl_enter),
+            ("middle_extend_exit", self.middle_extend_exit),
+        )
+        for name, val in unit_open_fields:
+            if not _is_finite_number(val) or not (0.0 < float(val) < 1.0):
+                raise ValueError(
+                    f"TrackingPipelineConfig.{name} must be in (0.0, 1.0), got {val!r}"
+                )
+
+        if self.index_exit_straightness >= self.index_enter_straightness:
             raise ValueError(
-                "Require pinch_enter_distance_m < pinch_exit_distance_m, "
-                f"got {self.pinch_enter_distance_m} >= {self.pinch_exit_distance_m}"
+                "Require index_exit_straightness < index_enter_straightness, "
+                f"got {self.index_exit_straightness} >= {self.index_enter_straightness}"
             )
-        if self.pinch_enter_ratio >= self.pinch_exit_ratio:
+        if self.middle_curl_enter >= self.middle_extend_exit:
             raise ValueError(
-                "Require pinch_enter_ratio < pinch_exit_ratio, "
-                f"got {self.pinch_enter_ratio} >= {self.pinch_exit_ratio}"
+                "Require middle_curl_enter < middle_extend_exit, "
+                f"got {self.middle_curl_enter} >= {self.middle_extend_exit}"
             )
 
         for conf_name, conf_val in (
@@ -201,9 +275,10 @@ class TrackingPipeline:
     1. Raw unfiltered hand detection via `RawHandDetector` (or injected detector).
     2. Single-stage landmark estimation via live-switchable `TrackerMode`
        (`KALMAN`, `ONE_EURO`, or `RAW`).
-    3. 3D orthonormal kinematics (`Hand3DPose`) + rotation-invariant 3D metric
-       pinch detection with Schmitt Trigger hysteresis (Draw & Thumb+Middle Eraser).
-    4. Active cursor & Debug HUD telemetry (`predicted_cursor_xy`, `measured_cursor_xy`).
+    3. 3D orthonormal kinematics (`Hand3DPose`) + rotation- & scale-invariant
+       3D 1-Finger Draw / 2-Finger Hover (`1F_2F`) Schmitt-trigger state machine.
+    4. Active `INDEX_TIP` cursor & Debug HUD telemetry (`predicted_cursor_xy`,
+       `measured_cursor_xy`).
     5. GoodNotes Hold-to-Snap stillness dwell timer (`dwell_duration_sec`).
     """
 
@@ -260,10 +335,19 @@ class TrackingPipeline:
             beta=resolved_config.one_euro_3d_beta,
             d_cutoff=resolved_config.one_euro_3d_d_cutoff,
         )
+        # Dedicated translation- & SO(3)-invariant scalar 1-Euro filter for [idx_str, mid_str]
+        self._gesture_filter: OneEuroFilter = OneEuroFilter(
+            min_cutoff=resolved_config.gesture_filter_min_cutoff,
+            beta=resolved_config.gesture_filter_beta,
+            d_cutoff=resolved_config.gesture_filter_d_cutoff,
+        )
 
-        # Pinch Schmitt-trigger state
+        # 1F/2F Schmitt-trigger draw latch & debounce state
         self._is_pinched: bool = False
-        self._is_eraser_gesture: bool = False
+        self._enter_confirm_count: int = 0
+        self._exit_confirm_count: int = 0
+        self._last_index_straightness: float = 0.0
+        self._last_middle_straightness: float = 0.0
 
         # GoodNotes Hold-to-Snap dwell timer state
         self._dwell_anchor_xy: Optional[Tuple[float, float]] = None
@@ -272,10 +356,12 @@ class TrackingPipeline:
         # Timing & last-known detection metadata (used during KALMAN GATED/COASTING)
         self._prev_timestamp: Optional[float] = None
         self._one_euro_clock: Optional[float] = None
+        self._gesture_clock: Optional[float] = None
         self._last_handedness: str = "Right"
         self._last_confidence: float = 0.0
         self._last_z_norm: Optional[np.ndarray] = None
         self._last_frame_shape: Tuple[int, int] = (720, 1280)
+        self._last_kalman_estimate: Optional[KalmanEstimate] = None
 
         # Detector (lazy-loaded only when not injected so module import stays pure NumPy)
         self._owns_detector: bool = detector is None
@@ -306,25 +392,43 @@ class TrackingPipeline:
 
     @property
     def is_pinched(self) -> bool:
-        """True while the Schmitt-trigger pinch state machine is latched."""
+        """True while the 1-Finger Draw (`1F_2F`) Schmitt-trigger latch is active."""
         return self._is_pinched
 
     @property
     def is_eraser_gesture(self) -> bool:
-        """True while a Thumb+Middle instant eraser pinch is latched."""
-        return self._is_eraser_gesture
+        """Always False in 1F/2F mode (eraser controlled via Air-Toolbar or `E` key)."""
+        return False
+
+    @property
+    def last_index_straightness(self) -> float:
+        """Most recent 3D index finger straightness in [0.0, 1.0] (0.0 when LOST)."""
+        return self._last_index_straightness
+
+    @property
+    def last_middle_straightness(self) -> float:
+        """Most recent 3D middle finger straightness in [0.0, 1.0] (0.0 when LOST)."""
+        return self._last_middle_straightness
+
+    @property
+    def last_kalman_estimate(self) -> Optional[KalmanEstimate]:
+        """Most recent `KalmanEstimate` (innovation/Mahalanobis telemetry) in `KALMAN` mode, else None."""
+        return self._last_kalman_estimate
 
     # ------------------------------------------------------------------
     # TrackingPipelineProtocol Lifecycle Methods
     # ------------------------------------------------------------------
 
     def _reset_filters(self) -> None:
-        """Reset all estimator states cleanly without wiping active pinch continuity."""
+        """Reset all estimator states cleanly without wiping active draw continuity."""
         self._kalman.reset()
         self._one_euro_2d.reset()
         self._one_euro_3d.reset()
+        self._gesture_filter.reset()
         self._one_euro_clock = None
+        self._gesture_clock = None
         self._last_z_norm = None
+        self._last_kalman_estimate = None
 
     def set_mode(self, mode: TrackerMode) -> None:
         """
@@ -344,10 +448,13 @@ class TrackingPipeline:
         self._dwell_duration_sec = 0.0
 
     def reset(self) -> None:
-        """Clear filter states, coasting counters, pinch latches, and dwell timers."""
+        """Clear filter states, coasting counters, draw latch, and dwell timers."""
         self._reset_filters()
         self._is_pinched = False
-        self._is_eraser_gesture = False
+        self._enter_confirm_count = 0
+        self._exit_confirm_count = 0
+        self._last_index_straightness = 0.0
+        self._last_middle_straightness = 0.0
         self._dwell_anchor_xy = None
         self._dwell_duration_sec = 0.0
         self._prev_timestamp = None
@@ -374,7 +481,7 @@ class TrackingPipeline:
         self.close()
 
     # ------------------------------------------------------------------
-    # Internal Helpers: Validation, Timing, Pinch Hysteresis & Dwell
+    # Internal Helpers: Validation, Timing, 1F/2F Gesture & Dwell
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -440,6 +547,16 @@ class TrackingPipeline:
         self._one_euro_clock += bounded_step
         return self._one_euro_clock
 
+    def _advance_gesture_clock(self, raw_dt: Optional[float]) -> float:
+        """Advance a strictly monotonic bounded clock for the scalar 1F/2F `OneEuroFilter`."""
+        if self._gesture_clock is None:
+            self._gesture_clock = 0.0
+            return 0.0
+        step = self.config.default_dt if raw_dt is None else raw_dt
+        bounded_step = max(_ONE_EURO_MIN_DT, min(_ONE_EURO_MAX_DT, float(step)))
+        self._gesture_clock += bounded_step
+        return self._gesture_clock
+
     def _compute_dts(self, ts: float) -> Tuple[float, float, Optional[float]]:
         """
         Compute `(kalman_dt, dwell_dt, raw_positive_dt)` in seconds and advance
@@ -488,137 +605,132 @@ class TrackingPipeline:
             norm_2d[:, 2] = z_norm
         return norm_2d
 
-    def _effective_pinch_thresholds_m(self, ref_scale: float) -> Tuple[float, float]:
-        """
-        Compute scale-consistent effective `(eff_enter_m, eff_exit_m)` thresholds in meters.
-
-        Preserves the exact OR/OR dual-threshold semantics (`dist <= enter_dist OR
-        ratio <= enter_ratio`, `dist >= exit_dist OR ratio >= exit_ratio`) across
-        normal adult hand scales (~8.5-12.5 cm), while guaranteeing a strictly
-        positive hysteresis deadband (`>= min_deadband_m`) for very small or very
-        large hands so Enter and Exit can never cross or collapse to 0 mm.
-        """
-        eff_exit_m = min(
-            self.config.pinch_exit_distance_m,
-            self.config.pinch_exit_ratio * ref_scale,
-        )
-        raw_enter_m = max(
-            self.config.pinch_enter_distance_m,
-            self.config.pinch_enter_ratio * ref_scale,
-        )
-        min_deadband_m = min(
-            0.5 * (self.config.pinch_exit_distance_m - self.config.pinch_enter_distance_m),
-            (self.config.pinch_exit_ratio - self.config.pinch_enter_ratio) * ref_scale,
-        )
-        eff_enter_m = min(raw_enter_m, eff_exit_m - min_deadband_m)
-        return eff_enter_m, eff_exit_m
-
-    @staticmethod
-    def _compute_pinch_progress(dist_m: float, eff_enter_m: float, eff_exit_m: float) -> float:
-        """Continuous, monotonic pinch progress in [0.0 (at/beyond exit), 1.0 (at/below enter)]."""
-        if not math.isfinite(dist_m) or dist_m >= eff_exit_m:
-            return 0.0
-        if dist_m <= eff_enter_m:
-            return 1.0
-        return clamp_unit((eff_exit_m - dist_m) / (eff_exit_m - eff_enter_m))
-
-    def _evaluate_pinch(
+    def _evaluate_gesture(
         self,
         pose: Hand3DPose,
         tracking_status: TrackingStatus,
-    ) -> Tuple[PinchState, int, float, float, float, bool]:
+        raw_landmarks_3d: Optional[np.ndarray] = None,
+        raw_pos_dt: Optional[float] = None,
+    ) -> Tuple[PinchState, float, float, float]:
         """
-        Evaluate rotation-invariant 3D metric pinch + Schmitt Trigger hysteresis.
+        Evaluate 3D SO(3)- and scale-invariant 1-Finger Draw / 2-Finger Hover (`1F_2F`)
+        gesture + Schmitt Trigger hysteresis with a dedicated scalar 1-Euro filter on
+        `[index_straightness, middle_straightness]` (bypassed in `TrackerMode.RAW`).
 
-        Pinch latch transitions (`HOVER -> PINCH_START` and `PINCHING -> PINCH_STOP`)
-        are evaluated only on confirmed `TrackingStatus.MEASURED` frames. During
-        `COASTING` or `GATED` frames, the active latch is frozen (still reporting
-        predicted 3D distance, ratio, and progress) so blind velocity extrapolation
-        can neither draw phantom strokes nor prematurely break active strokes.
+        On confirmed `TrackingStatus.MEASURED` frames in `KALMAN`/`ONE_EURO` modes,
+        finger straightness is computed directly from raw 3D world landmarks and
+        smoothed via `_gesture_filter` so differential 3D landmark filter lag during
+        fast hand sweeps cannot distort joint geometry or break an active stroke.
+        During `COASTING` or `GATED` frames, the active draw latch is frozen and
+        `_gesture_filter` is not fed untrusted outliers (still reporting predicted
+        3D middle-finger chord length, straightness, and progress).
 
         Returns
         -------
-        Tuple[PinchState, int, float, float, float, bool]
-            `(pinch_state, active_tip_idx, dist_3d_m, ratio, pinch_progress, is_eraser)`
+        Tuple[PinchState, float, float, float]
+            `(pinch_state, mid_chord_3d_m, mid_straightness, draw_progress)`
         """
-        thumb_3d = pose.thumb_tip_3d
-        index_3d = pose.index_tip_3d
-        middle_3d = pose.middle_tip_3d
-        ref_scale = pose.ref_scale  # Guaranteed >= MIN_REF_SCALE_M (0.04 m)
+        if (
+            self._mode != TrackerMode.RAW
+            and tracking_status == TrackingStatus.MEASURED
+            and raw_landmarks_3d is not None
+        ):
+            src_3d = raw_landmarks_3d
+        else:
+            src_3d = pose.world_landmarks_3d
 
-        eff_enter_m, eff_exit_m = self._effective_pinch_thresholds_m(ref_scale)
+        _, idx_str = _finger_straightness_3d(src_3d, INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP)
+        _, mid_str = _finger_straightness_3d(
+            src_3d, MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP
+        )
+        # Filtered 3D middle-finger chord length (meters) from the active estimator's pose
+        mid_chord = _safe_dist_3d(
+            pose.world_landmarks_3d[MIDDLE_MCP],
+            pose.world_landmarks_3d[MIDDLE_TIP],
+        )
 
-        dist_index = _safe_dist_3d(thumb_3d, index_3d)
-        dist_middle = _safe_dist_3d(thumb_3d, middle_3d)
-        with np.errstate(over="ignore", invalid="ignore"):
-            ratio_index = float(dist_index / ref_scale) if math.isfinite(dist_index) else float("inf")
-            ratio_middle = float(dist_middle / ref_scale) if math.isfinite(dist_middle) else float("inf")
+        if self._mode != TrackerMode.RAW and tracking_status == TrackingStatus.MEASURED:
+            if math.isfinite(idx_str) and math.isfinite(mid_str):
+                gest_ts = self._advance_gesture_clock(raw_pos_dt)
+                raw_pair = np.array([idx_str, mid_str], dtype=np.float64)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    filt_pair = np.asarray(
+                        self._gesture_filter.filter(raw_pair, timestamp=gest_ts),
+                        dtype=np.float64,
+                    )
+                if np.isfinite(filt_pair).all():
+                    idx_str = clamp_unit(float(filt_pair[0]))
+                    mid_str = clamp_unit(float(filt_pair[1]))
+                else:
+                    self._gesture_filter.reset()
+                    self._gesture_clock = 0.0
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        self._gesture_filter.filter(raw_pair, timestamp=0.0)
+            else:
+                self._gesture_filter.reset()
+                self._gesture_clock = None
+
+        self._last_index_straightness = idx_str
+        self._last_middle_straightness = mid_str
 
         if tracking_status != TrackingStatus.MEASURED:
-            if self._is_pinched:
-                if self._is_eraser_gesture:
-                    active_tip_idx = MIDDLE_TIP
-                    dist_3d, ratio = dist_middle, ratio_middle
-                else:
-                    active_tip_idx = INDEX_TIP
-                    dist_3d, ratio = dist_index, ratio_index
-                pinch_state = PinchState.PINCHING
-            else:
-                active_tip_idx = INDEX_TIP
-                dist_3d, ratio = dist_index, ratio_index
-                pinch_state = PinchState.HOVER
+            pinch_state = PinchState.PINCHING if self._is_pinched else PinchState.HOVER
         elif not self._is_pinched:
-            enter_index = dist_index <= eff_enter_m
-            enter_middle = dist_middle <= eff_enter_m
-
-            if enter_middle and (not enter_index or dist_middle < dist_index):
-                self._is_pinched = True
-                self._is_eraser_gesture = True
-                pinch_state = PinchState.PINCH_START
-                active_tip_idx = MIDDLE_TIP
-                dist_3d, ratio = dist_middle, ratio_middle
-            elif enter_index:
-                self._is_pinched = True
-                self._is_eraser_gesture = False
-                pinch_state = PinchState.PINCH_START
-                active_tip_idx = INDEX_TIP
-                dist_3d, ratio = dist_index, ratio_index
+            self._exit_confirm_count = 0
+            enter_draw = (
+                idx_str >= self.config.index_enter_straightness
+                and mid_str <= self.config.middle_curl_enter
+            )
+            if enter_draw:
+                self._enter_confirm_count += 1
+                if self._enter_confirm_count >= self.config.gesture_enter_debounce_frames:
+                    self._is_pinched = True
+                    self._enter_confirm_count = 0
+                    pinch_state = PinchState.PINCH_START
+                else:
+                    pinch_state = PinchState.HOVER
             else:
-                self._is_eraser_gesture = False
+                self._enter_confirm_count = 0
                 pinch_state = PinchState.HOVER
-                active_tip_idx = INDEX_TIP
-                dist_3d, ratio = dist_index, ratio_index
         else:
-            # Stay locked to the active finger pair until its exit threshold is reached
-            # so strokes never flip between Draw and Eraser mid-gesture.
-            if self._is_eraser_gesture:
-                active_tip_idx = MIDDLE_TIP
-                dist_3d, ratio = dist_middle, ratio_middle
+            self._enter_confirm_count = 0
+            exit_draw = (
+                idx_str < self.config.index_exit_straightness
+                or mid_str >= self.config.middle_extend_exit
+            )
+            if exit_draw:
+                self._exit_confirm_count += 1
+                if self._exit_confirm_count >= self.config.gesture_release_debounce_frames:
+                    self._is_pinched = False
+                    self._exit_confirm_count = 0
+                    pinch_state = PinchState.PINCH_STOP
+                else:
+                    pinch_state = PinchState.PINCHING
             else:
-                active_tip_idx = INDEX_TIP
-                dist_3d, ratio = dist_index, ratio_index
-
-            if dist_3d >= eff_exit_m:
-                self._is_pinched = False
-                self._is_eraser_gesture = False
-                pinch_state = PinchState.PINCH_STOP
-            else:
+                self._exit_confirm_count = 0
                 pinch_state = PinchState.PINCHING
 
-        progress = self._compute_pinch_progress(dist_3d, eff_enter_m, eff_exit_m)
+        # Continuous, monotonic draw readiness in [0.0 (2-finger/fist hover), 1.0 (1-finger draw)]
+        if idx_str < self.config.index_exit_straightness or (
+            not self._is_pinched and idx_str < self.config.index_enter_straightness
+        ):
+            progress = 0.0
+        else:
+            progress = clamp_unit(
+                (self.config.middle_extend_exit - mid_str)
+                / (self.config.middle_extend_exit - self.config.middle_curl_enter)
+            )
+
         return (
             pinch_state,
-            active_tip_idx,
-            _sanitize_metric(dist_3d),
-            _sanitize_metric(ratio),
+            _sanitize_metric(mid_chord),
+            _sanitize_metric(mid_str),
             progress,
-            self._is_eraser_gesture,
         )
 
     def _update_dwell_timer(
         self,
         pinch_state: PinchState,
-        is_eraser_gesture: bool,
         cursor_xy: Optional[Tuple[float, float]],
         dwell_dt: float,
         tracking_status: TrackingStatus,
@@ -626,21 +738,20 @@ class TrackingPipeline:
         """
         Update GoodNotes Hold-to-Snap stationary dwell timer.
 
-        Accumulates `dwell_duration_sec += dwell_dt` while `PINCHING` (draw only),
+        Accumulates `dwell_duration_sec += dwell_dt` while `PINCHING` (1-finger draw),
         `tracking_status == TrackingStatus.MEASURED`, and cursor remains within
         `<= dwell_radius_px` (default 10.0 px) of the stillness anchor.
         During `COASTING` or `GATED` frames, dwell is frozen (no phantom dwell
         accumulation when the hand is absent/occluded, while still resetting if
         cursor drifts beyond `dwell_radius_px`). Resets anchor and zeroes
-        duration immediately on movement > radius, eraser gesture, pinch release,
-        or hand loss.
+        duration immediately on movement > radius, gesture release, or hand loss.
         """
-        if pinch_state == PinchState.PINCH_START and not is_eraser_gesture and cursor_xy is not None:
+        if pinch_state == PinchState.PINCH_START and cursor_xy is not None:
             self._dwell_anchor_xy = cursor_xy
             self._dwell_duration_sec = 0.0
             return 0.0
 
-        if pinch_state == PinchState.PINCHING and not is_eraser_gesture and cursor_xy is not None:
+        if pinch_state == PinchState.PINCHING and cursor_xy is not None:
             if self._dwell_anchor_xy is None:
                 self._dwell_anchor_xy = cursor_xy
                 self._dwell_duration_sec = 0.0
@@ -664,11 +775,16 @@ class TrackingPipeline:
     def _build_lost_frame(self, ts: float) -> HandTrackingFrame:
         """
         Build a `TrackingStatus.LOST` frame, emitting a one-shot `PINCH_STOP`
-        if the hand was lost while pinched so active strokes close cleanly.
+        if the hand was lost while drawing so active strokes close cleanly.
         """
         was_pinched = self._is_pinched
         self._is_pinched = False
-        self._is_eraser_gesture = False
+        self._enter_confirm_count = 0
+        self._exit_confirm_count = 0
+        self._last_index_straightness = 0.0
+        self._last_middle_straightness = 0.0
+        self._gesture_filter.reset()
+        self._gesture_clock = None
         self._dwell_anchor_xy = None
         self._dwell_duration_sec = 0.0
         self._last_z_norm = None
@@ -765,6 +881,7 @@ class TrackingPipeline:
                 estimate = self._kalman.update(None, None, kalman_dt)
                 status = estimate.status
 
+            self._last_kalman_estimate = estimate
             if status == TrackingStatus.LOST or estimate.landmarks_pixel is None or estimate.world_landmarks_3d is None:
                 return self._build_lost_frame(ts)
 
@@ -773,6 +890,7 @@ class TrackingPipeline:
             predicted_px = estimate.predicted_landmarks_pixel
 
         elif self._mode == TrackerMode.ONE_EURO:
+            self._last_kalman_estimate = None
             if validated_det is None:
                 self._one_euro_2d.reset()
                 self._one_euro_3d.reset()
@@ -808,6 +926,7 @@ class TrackingPipeline:
             predicted_px = None
 
         else:  # TrackerMode.RAW
+            self._last_kalman_estimate = None
             if validated_det is None:
                 return self._build_lost_frame(ts)
 
@@ -837,47 +956,42 @@ class TrackingPipeline:
             world_landmarks_3d=est_3d,
         )
 
-        # Stage 3: 3D Metric Pinch + Schmitt Hysteresis (frozen during COASTING/GATED)
-        (
-            pinch_state,
-            active_tip_idx,
-            dist_3d_m,
-            pinch_ratio,
-            pinch_progress,
-            is_eraser,
-        ) = self._evaluate_pinch(pose, status)
+        # Stage 3: 3D SO(3)- & Scale-Invariant 1F/2F Gesture + Scalar 1-Euro + Hysteresis
+        raw_3d_for_gesture = validated_det[2] if validated_det is not None else None
+        pinch_state, mid_chord_3d_m, mid_straightness, draw_progress = self._evaluate_gesture(
+            pose,
+            status,
+            raw_landmarks_3d=raw_3d_for_gesture,
+            raw_pos_dt=raw_pos_dt,
+        )
 
-        # Stage 4: Single-stage cursor & Debug HUD telemetry (consistent active finger pair)
-        cursor_xy = _midpoint_xy(pose.landmarks_pixel, active_tip_idx)
-        predicted_cursor_xy = (
-            _midpoint_xy(predicted_px, active_tip_idx) if predicted_px is not None else None
-        )
-        measured_cursor_xy = (
-            _midpoint_xy(measured_px, active_tip_idx) if measured_px is not None else None
-        )
+        # Stage 4: Single-stage INDEX_TIP stylus cursor & Debug HUD telemetry
+        cursor_xy = _index_tip_xy(pose.landmarks_pixel)
+        predicted_cursor_xy = _index_tip_xy(predicted_px) if predicted_px is not None else None
+        measured_cursor_xy = _index_tip_xy(measured_px) if measured_px is not None else None
 
         # Stage 5: GoodNotes Hold-to-Snap stationary dwell timer
-        dwell_sec = self._update_dwell_timer(pinch_state, is_eraser, cursor_xy, dwell_dt, status)
+        dwell_sec = self._update_dwell_timer(pinch_state, cursor_xy, dwell_dt, status)
 
         return HandTrackingFrame(
             timestamp=ts,
             pose=pose,
             pinch_state=pinch_state,
             cursor_xy=cursor_xy,
-            pinch_progress=pinch_progress,
-            is_eraser_gesture=is_eraser,
+            pinch_progress=draw_progress,
+            is_eraser_gesture=False,
             tracking_status=status,
             tracker_mode=self._mode,
             predicted_cursor_xy=predicted_cursor_xy,
             measured_cursor_xy=measured_cursor_xy,
             dwell_duration_sec=dwell_sec,
-            pinch_dist_3d_m=dist_3d_m,
-            pinch_ratio=pinch_ratio,
+            pinch_dist_3d_m=mid_chord_3d_m,
+            pinch_ratio=mid_straightness,
         )
 
     def process(self, frame_bgr: np.ndarray, timestamp: float) -> HandTrackingFrame:
         """
-        Detect, estimate (Predict-Correct / 1-Euro / Raw), and evaluate 3D pinch + dwell.
+        Detect, estimate (Predict-Correct / 1-Euro / Raw), and evaluate 1F/2F gesture + dwell.
 
         Parameters
         ----------
@@ -896,10 +1010,7 @@ class TrackingPipeline:
 
         ts = self._validate_timestamp(timestamp)
         height, width = self._validate_frame_bgr(frame_bgr)
-
         if height == 0 or width == 0:
-            # Empty frame: propagate missing measurement safely using last valid frame shape
             return self.process_detection(None, self._last_frame_shape, ts)
-
-        detection = self._detect_primary(frame_bgr, ts)
-        return self.process_detection(detection, (height, width), ts)
+        raw_det = self._detect_primary(frame_bgr, ts)
+        return self.process_detection(raw_det, (height, width), ts)
