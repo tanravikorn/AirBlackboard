@@ -18,6 +18,14 @@ Covers [T13] ShapeRecognizer:
 - CW/CCW, start-corner/mid-edge, scale, and 0..360 deg rotation invariance under noisy air-drawing
 - Anti-false-positive rejection of handwriting letters (S, M, W, 8, B, P, 6, C, U, Z), spirals, and scribbles
 - End-to-end classification latency budget (< 2.0 ms per stroke)
+
+Covers [T14] Statistical Noisy Dataset (>= 95% Accuracy) & Mouse Sandbox:
+- >= 30 randomized noisy samples per class (LINE, TRIANGLE, RECTANGLE/Square, CIRCLE, ELLIPSE)
+  with Gaussian jitter, random rotations/scales, imperfect closure gaps, and stationary hold tails
+- Strict geometry payload verification & >= 95% per-class and overall accuracy assertions
+- >= 70 randomized negative handwriting/scribble samples (S, M, W, figure-8, zig-zags, spirals, tiny dots)
+  asserting false-positive rate <= 5%
+- Headless functional & CLI self-test coverage for `src/shapes/demo.py` (`python -m src.shapes.demo`)
 """
 
 from __future__ import annotations
@@ -1207,3 +1215,443 @@ def test_recognizer_execution_latency_below_2_milliseconds():
     ms_per_stroke = elapsed_ms / float(iterations * len(strokes))
 
     assert ms_per_stroke < 2.0, f"ShapeRecognizer too slow: {ms_per_stroke:.4f} ms/stroke (budget < 2.0 ms)"
+
+
+# ===========================================================================
+# [T14] Statistical Noisy Shape Suite (>= 95% Accuracy) & Mouse Sandbox Tests
+# ===========================================================================
+
+def _apply_realistic_air_noise(
+    pts: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    with_hold_tail: bool = True,
+) -> List[Tuple[float, float]]:
+    """Inject realistic 60 FPS hand-tracking Gaussian jitter, dense hold tail, and occasional flick."""
+    xs, ys = pts[:, 0], pts[:, 1]
+    diag = max(32.0, math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min())))
+    sigma = float(rng.uniform(0.006, 0.014)) * diag
+    noisy = pts + rng.normal(0.0, sigma, size=pts.shape)
+
+    if with_hold_tail:
+        hold_count = int(rng.integers(24, 46))
+        tail_sigma = max(1.2, 0.85 * sigma)
+        tail = noisy[-1] + rng.normal(0.0, tail_sigma, size=(hold_count, 2))
+        noisy = np.vstack((noisy, tail))
+        if float(rng.random()) < 0.30:
+            flick = noisy[-1:] + rng.uniform(-10.0, 10.0, size=(1, 2))
+            noisy = np.vstack((noisy, flick))
+
+    return [(float(x), float(y)) for x, y in noisy]
+
+
+def _make_gapped_or_rounded_polygon(
+    vertices: List[Tuple[float, float]],
+    *,
+    points_per_edge: int = 24,
+    corner_blend_frac: float = 0.0,
+    gap_diag_frac: float = 0.0,
+) -> np.ndarray:
+    """Build a closed polygon with optional Bezier corner rounding and a start-to-end gap."""
+    if corner_blend_frac > 0.0:
+        pts = _make_rounded_polygon(
+            vertices,
+            corner_blend_frac=corner_blend_frac,
+            points_per_edge=points_per_edge,
+        )
+    else:
+        pts = _make_polygon(vertices, points_per_edge=points_per_edge, close=True)
+
+    if gap_diag_frac > 0.0:
+        xs, ys = pts[:, 0], pts[:, 1]
+        diag = math.hypot(float(xs.max() - xs.min()), float(ys.max() - ys.min()))
+        target_gap = gap_diag_frac * diag
+        for idx in range(len(pts) - 1, 10, -1):
+            if float(np.linalg.norm(pts[idx] - pts[0])) >= target_gap:
+                pts = pts[: idx + 1]
+                break
+    return pts
+
+
+def _assert_valid_geometry_payload(fit: ShapeFitResult, expected_type: ShapeType) -> None:
+    """Verify ShapeFitResult payload invariants (vertices count, finite positive axes, confidence)."""
+    assert fit.is_valid
+    assert fit.shape_type == expected_type
+    assert 0.75 <= fit.confidence <= 1.0
+    assert math.isfinite(fit.angle_deg)
+
+    if expected_type in (ShapeType.LINE, ShapeType.TRIANGLE, ShapeType.RECTANGLE):
+        expected_v = {
+            ShapeType.LINE: 2,
+            ShapeType.TRIANGLE: 3,
+            ShapeType.RECTANGLE: 4,
+        }[expected_type]
+        assert fit.vertices is not None and len(fit.vertices) == expected_v
+        v = np.asarray(fit.vertices, dtype=np.float64)
+        assert bool(np.all(np.isfinite(v)))
+        if expected_type == ShapeType.LINE:
+            assert math.hypot(float(v[1, 0] - v[0, 0]), float(v[1, 1] - v[0, 1])) >= 25.0
+        else:
+            nxt = np.vstack((v[1:], v[:1]))
+            area2 = abs(float(np.dot(v[:, 0], nxt[:, 1]) - np.dot(nxt[:, 0], v[:, 1])))
+            assert area2 > 100.0
+    else:
+        assert fit.center is not None and len(fit.center) == 2
+        assert math.isfinite(fit.center[0]) and math.isfinite(fit.center[1])
+        assert fit.axes is not None and len(fit.axes) == 2
+        rx, ry = fit.axes
+        assert math.isfinite(rx) and math.isfinite(ry) and rx > 0.0 and ry > 0.0
+        if expected_type == ShapeType.CIRCLE:
+            assert rx == pytest.approx(ry, abs=1e-6)
+            assert fit.angle_deg == pytest.approx(0.0, abs=1e-9)
+        else:
+            assert rx > ry
+            assert 0.0 <= fit.angle_deg < 180.0
+
+
+def test_t14_statistical_noisy_positive_dataset_above_95_percent():
+    """Verify >= 95% recognition accuracy across >= 30 noisy samples per class (150 total)."""
+    rec = ShapeRecognizer()
+    rng = np.random.default_rng(20261208)
+    samples_per_class = 30  # >= 20 required per class
+
+    class_counts = {
+        ShapeType.LINE: [0, 0],
+        ShapeType.TRIANGLE: [0, 0],
+        ShapeType.RECTANGLE: [0, 0],
+        ShapeType.CIRCLE: [0, 0],
+        ShapeType.ELLIPSE: [0, 0],
+    }
+    failures: List[str] = []
+
+    # 1. LINE (30 samples: horizontal, vertical, diagonal)
+    for i in range(samples_per_class):
+        length = float(rng.uniform(75.0, 480.0))
+        variant = i % 3
+        if variant == 0:
+            deg = float(rng.uniform(-5.3, 5.3))  # horizontal snap range
+        elif variant == 1:
+            deg = 90.0 + float(rng.uniform(-5.3, 5.3))  # vertical snap range
+        else:
+            deg = float(rng.uniform(0.0, 360.0))  # arbitrary diagonal
+        n = int(rng.integers(36, 95))
+        t = np.linspace(0.0, 1.0, n) ** float(rng.uniform(0.75, 1.5))
+        pts = _rotate_points(
+            np.column_stack((640.0 - 0.5 * length + length * t, np.full(n, 360.0))),
+            deg,
+            center=(640.0, 360.0),
+        )
+        if i % 2 == 1:
+            pts = pts[::-1]
+        stroke = _apply_realistic_air_noise(pts, rng, with_hold_tail=bool(i % 4 != 0))
+        fit = rec.recognize(stroke)
+        class_counts[ShapeType.LINE][1] += 1
+        if fit.shape_type == ShapeType.LINE:
+            _assert_valid_geometry_payload(fit, ShapeType.LINE)
+            class_counts[ShapeType.LINE][0] += 1
+        else:
+            failures.append(f"LINE#{i}(deg={deg:.1f}, len={length:.0f}) -> {fit.shape_type}")
+
+    # 2. TRIANGLE (30 samples: equilateral, isosceles, right, obtuse, rotated)
+    for i in range(samples_per_class):
+        scale = float(rng.uniform(80.0, 215.0))
+        kind = i % 4
+        if kind == 0:  # equilateral
+            verts = [(640.0 - scale, 360.0 + 0.58 * scale), (640.0 + scale, 360.0 + 0.58 * scale), (640.0, 360.0 - 1.15 * scale)]
+        elif kind == 1:  # isosceles
+            verts = [(640.0 - 0.65 * scale, 360.0 + scale), (640.0 + 0.65 * scale, 360.0 + scale), (640.0, 360.0 - 1.2 * scale)]
+        elif kind == 2:  # right-angled
+            verts = [(640.0 - scale, 360.0 - 0.8 * scale), (640.0 - scale, 360.0 + 0.8 * scale), (640.0 + 1.1 * scale, 360.0 + 0.8 * scale)]
+        else:  # obtuse
+            verts = [(640.0 - 1.25 * scale, 360.0 + 0.5 * scale), (640.0 + 1.25 * scale, 360.0 + 0.5 * scale), (640.0 - 0.25 * scale, 360.0 - 0.55 * scale)]
+
+        gap = 0.0 if i % 4 == 0 else float(rng.uniform(0.0, 0.16))
+        pts = _make_gapped_or_rounded_polygon(
+            verts,
+            points_per_edge=24,
+            corner_blend_frac=float(rng.uniform(0.0, 0.09)),
+            gap_diag_frac=gap,
+        )
+        if gap == 0.0 and i % 4 == 0:
+            pts = np.roll(pts, int(rng.integers(5, 25)), axis=0)
+        pts = _rotate_points(pts, float(rng.uniform(0.0, 360.0)), center=(640.0, 360.0))
+        if i % 2 == 1:
+            pts = pts[::-1]
+        stroke = _apply_realistic_air_noise(pts, rng, with_hold_tail=True)
+        fit = rec.recognize(stroke)
+        class_counts[ShapeType.TRIANGLE][1] += 1
+        if fit.shape_type == ShapeType.TRIANGLE:
+            _assert_valid_geometry_payload(fit, ShapeType.TRIANGLE)
+            class_counts[ShapeType.TRIANGLE][0] += 1
+        else:
+            failures.append(f"TRIANGLE#{i}(kind={kind}) -> {fit.shape_type}")
+
+    # 3. RECTANGLE & Square (30 samples: 15 Squares + 15 Rectangles, axis-aligned & rotated)
+    for i in range(samples_per_class):
+        w = float(rng.uniform(95.0, 330.0))
+        is_square_case = i % 2 == 0
+        h = w * (float(rng.uniform(0.91, 1.0)) if is_square_case else float(rng.uniform(0.35, 0.78)))
+        verts = [
+            (640.0 - 0.5 * w, 360.0 - 0.5 * h),
+            (640.0 + 0.5 * w, 360.0 - 0.5 * h),
+            (640.0 + 0.5 * w, 360.0 + 0.5 * h),
+            (640.0 - 0.5 * w, 360.0 + 0.5 * h),
+        ]
+        gap = 0.0 if i % 3 == 0 else float(rng.uniform(0.0, 0.16))
+        pts = _make_gapped_or_rounded_polygon(
+            verts,
+            points_per_edge=22,
+            corner_blend_frac=float(rng.uniform(0.0, 0.09)),
+            gap_diag_frac=gap,
+        )
+        if gap == 0.0 and i % 3 == 0:
+            pts = np.roll(pts, int(rng.integers(4, 24)), axis=0)
+        deg = float(rng.uniform(-8.5, 8.5)) if i % 3 == 0 else float(rng.uniform(0.0, 360.0))
+        pts = _rotate_points(pts, deg, center=(640.0, 360.0))
+        if i % 2 == 1:
+            pts = pts[::-1]
+        stroke = _apply_realistic_air_noise(pts, rng, with_hold_tail=True)
+        fit = rec.recognize(stroke)
+        class_counts[ShapeType.RECTANGLE][1] += 1
+        if fit.shape_type == ShapeType.RECTANGLE:
+            _assert_valid_geometry_payload(fit, ShapeType.RECTANGLE)
+            class_counts[ShapeType.RECTANGLE][0] += 1
+        else:
+            failures.append(f"RECT#{i}(sq={is_square_case}, deg={deg:.1f}) -> {fit.shape_type}")
+
+    # 4. CIRCLE (30 samples: radii 40..175 px, aspect 0.89..1.00, gaps & overshoots)
+    for i in range(samples_per_class):
+        rx = float(rng.uniform(42.0, 175.0))
+        ry = rx * float(rng.uniform(0.89, 1.00))
+        sweep = float(rng.uniform(326.0, 382.0))
+        n = int(rng.integers(65, 125))
+        u = np.linspace(0.0, 1.0, n)
+        u = u + 0.04 * np.sin(3.0 * math.pi * u)
+        th = np.deg2rad(float(rng.uniform(0.0, 360.0)) + u * sweep)
+        pts = _rotate_points(
+            np.column_stack((640.0 + rx * np.cos(th), 360.0 + ry * np.sin(th))),
+            float(rng.uniform(0.0, 180.0)),
+            center=(640.0, 360.0),
+        )
+        if i % 2 == 1:
+            pts = pts[::-1]
+        stroke = _apply_realistic_air_noise(pts, rng, with_hold_tail=True)
+        fit = rec.recognize(stroke)
+        class_counts[ShapeType.CIRCLE][1] += 1
+        if fit.shape_type == ShapeType.CIRCLE:
+            _assert_valid_geometry_payload(fit, ShapeType.CIRCLE)
+            class_counts[ShapeType.CIRCLE][0] += 1
+        else:
+            failures.append(f"CIRCLE#{i}(rx={rx:.0f}, ry={ry:.0f}) -> {fit.shape_type}")
+
+    # 5. ELLIPSE (30 samples: aspect 0.32..0.77, angles 0..180 deg, gaps & overshoots)
+    for i in range(samples_per_class):
+        rx = float(rng.uniform(85.0, 210.0))
+        ry = rx * float(rng.uniform(0.32, 0.76))
+        sweep = float(rng.uniform(330.0, 378.0))
+        n = int(rng.integers(70, 130))
+        th = np.deg2rad(float(rng.uniform(0.0, 360.0)) + np.linspace(0.0, sweep, n))
+        pts = _rotate_points(
+            np.column_stack((640.0 + rx * np.cos(th), 360.0 + ry * np.sin(th))),
+            float(rng.uniform(0.0, 180.0)),
+            center=(640.0, 360.0),
+        )
+        if i % 2 == 1:
+            pts = pts[::-1]
+        stroke = _apply_realistic_air_noise(pts, rng, with_hold_tail=True)
+        fit = rec.recognize(stroke)
+        class_counts[ShapeType.ELLIPSE][1] += 1
+        if fit.shape_type == ShapeType.ELLIPSE:
+            _assert_valid_geometry_payload(fit, ShapeType.ELLIPSE)
+            class_counts[ShapeType.ELLIPSE][0] += 1
+        else:
+            failures.append(f"ELLIPSE#{i}(ratio={ry/rx:.2f}) -> {fit.shape_type}")
+
+    total_ok = sum(ok for ok, _ in class_counts.values())
+    total_n = sum(n for _, n in class_counts.values())
+    overall_acc = total_ok / float(total_n)
+
+    for stype, (ok, count) in class_counts.items():
+        cls_acc = ok / float(count)
+        assert cls_acc >= 0.95, (
+            f"{stype.value} accuracy {cls_acc:.3f} < 0.95 ({ok}/{count}); failures={failures}"
+        )
+    assert overall_acc >= 0.95, (
+        f"Overall noisy shape accuracy {overall_acc:.3f} < 0.95 ({total_ok}/{total_n}); failures={failures}"
+    )
+
+
+def test_t14_negative_handwriting_scribble_and_tiny_dot_suite():
+    """Verify false-positive rate <= 5% (and core negatives 0%) on S, M, W, figure-8, zig-zags, spirals, and dots."""
+    rec = ShapeRecognizer()
+    rng = np.random.default_rng(20261209)
+    negatives: List[Tuple[str, List[Tuple[float, float]]]] = []
+
+    # 1. Letters S, M, W (10 noisy rotated/scaled samples each = 30)
+    for i in range(10):
+        t = np.linspace(0.0, 1.0, 95)
+        amp = float(rng.uniform(45.0, 95.0))
+        h = float(rng.uniform(160.0, 300.0))
+        s_pts = _rotate_points(
+            np.column_stack((640.0 + amp * np.sin(2.0 * math.pi * t), (360.0 - 0.5 * h) + h * t)),
+            float(rng.uniform(-35.0, 35.0)),
+            center=(640.0, 360.0),
+        )
+        negatives.append((f"S#{i}", _apply_realistic_air_noise(s_pts, rng)))
+
+        sc = float(rng.uniform(0.7, 1.35))
+        m_pts = _rotate_points(
+            _make_polygon(
+                [(500, 460), (535, 240), (640, 385), (745, 240), (780, 460)],
+                points_per_edge=18,
+                close=False,
+            ) * sc,
+            float(rng.uniform(-25.0, 25.0)),
+            center=(640.0 * sc, 350.0 * sc),
+        )
+        negatives.append((f"M#{i}", _apply_realistic_air_noise(m_pts, rng)))
+
+        w_pts = _rotate_points(
+            _make_polygon(
+                [(500, 240), (545, 460), (640, 305), (735, 460), (780, 240)],
+                points_per_edge=18,
+                close=False,
+            ) * sc,
+            float(rng.uniform(-25.0, 25.0)),
+            center=(640.0 * sc, 350.0 * sc),
+        )
+        negatives.append((f"W#{i}", _apply_realistic_air_noise(w_pts, rng)))
+
+    # 2. Figure-8 (10 symmetric & asymmetric rotated variants)
+    for i in range(10):
+        t = np.linspace(0.0, 2.0 * math.pi, 110)
+        r_top = float(rng.uniform(45.0, 80.0))
+        r_bot = float(rng.uniform(55.0, 100.0))
+        top = np.column_stack((640.0 + r_top * np.sin(t[:55]), (360.0 - r_top) + r_top * np.cos(t[:55])))
+        bot = np.column_stack((640.0 - r_bot * np.sin(t[:55]), (360.0 + r_bot) - r_bot * np.cos(t[:55])))
+        f8 = _rotate_points(np.vstack((top, bot)), float(rng.uniform(0.0, 360.0)), center=(640.0, 360.0))
+        negatives.append((f"fig8#{i}", _apply_realistic_air_noise(f8, rng)))
+
+    # 3. Zig-Zags (10 multi-peak open zig-zag strokes)
+    for i in range(10):
+        peaks = int(rng.integers(4, 7))
+        zz_verts = [
+            (460.0 + k * (360.0 / peaks), 270.0 if k % 2 == 0 else 450.0)
+            for k in range(peaks + 1)
+        ]
+        zz = _rotate_points(
+            _make_polygon(zz_verts, points_per_edge=16, close=False),
+            float(rng.uniform(0.0, 360.0)),
+            center=(640.0, 360.0),
+        )
+        negatives.append((f"zigzag#{i}", _apply_realistic_air_noise(zz, rng)))
+
+    # 4. Spirals (10 inward/outward multi-turn spirals)
+    for i in range(10):
+        turns = float(rng.uniform(1.85, 3.4))
+        th = np.linspace(0.0, turns * 2.0 * math.pi, 135)
+        rad = np.linspace(18.0, float(rng.uniform(105.0, 165.0)), 135)
+        if i % 2 == 1:
+            rad = rad[::-1]
+        sp = np.column_stack((640.0 + rad * np.cos(th), 360.0 + rad * np.sin(th)))
+        negatives.append((f"spiral#{i}", _apply_realistic_air_noise(sp, rng)))
+
+    # 5. Tiny Dots & Short Micro-Ticks (10 samples)
+    for i in range(10):
+        if i % 2 == 0:
+            n_dot = int(rng.integers(1, 35))
+            dot = np.array([640.0, 360.0]) + rng.normal(0.0, 2.0, size=(n_dot, 2))
+            negatives.append((f"dot#{i}", [(float(x), float(y)) for x, y in dot]))
+        else:
+            short_len = float(rng.uniform(4.0, 22.0))
+            tick = _make_line((640.0, 360.0), (640.0 + short_len, 360.0 + 3.0), n=10)
+            negatives.append((f"micro_tick#{i}", [(float(x), float(y)) for x, y in tick]))
+
+    false_positives: List[str] = []
+    for label, stroke in negatives:
+        fit = rec.recognize(stroke)
+        if fit.shape_type != ShapeType.NONE or fit.is_valid or fit.confidence != 0.0:
+            false_positives.append(f"{label} -> {fit.shape_type.value}({fit.confidence:.2f})")
+
+    fp_rate = len(false_positives) / float(len(negatives))
+    assert fp_rate <= 0.05, (
+        f"Negative false-positive rate {fp_rate:.3f} > 0.05 ({len(false_positives)}/{len(negatives)}): {false_positives}"
+    )
+    assert not false_positives, f"Expected 0 false positives, got: {false_positives}"
+
+
+# ---------------------------------------------------------------------------
+# 14. Interactive Mouse Sandbox (`src/shapes/demo.py`) Headless Verification
+# ---------------------------------------------------------------------------
+
+def test_shapes_demo_sandbox_hold_snap_tuning_and_cli_self_test():
+    """Verify `src/shapes/demo.py` mouse hold-to-snap, threshold tuning, isolation, and CLI `--self-test`."""
+    import cv2
+
+    from src.shapes.demo import ShapesDemoApp, main as demo_main
+
+    app = ShapesDemoApp(width=1280, height=720, hold_duration_sec=0.55, min_confidence=0.75)
+
+    # 1. Draw a freehand rectangle on the left pane and hold stationary >= 0.55 s -> snaps mid-drag!
+    rect_pts = _make_polygon([(140.0, 200.0), (420.0, 200.0), (420.0, 420.0), (140.0, 420.0)], points_per_edge=18)
+    t = 1.0
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, int(rect_pts[0, 0]), int(rect_pts[0, 1]), timestamp=t)
+    for x, y in rect_pts[1:]:
+        t += 0.010
+        app.handle_mouse(cv2.EVENT_MOUSEMOVE, int(round(x)), int(round(y)), timestamp=t)
+
+    # Partial hold (0.25 s < 0.55 s): dwell ring active, not snapped yet
+    assert not app.tick(t + 0.25)
+    frame_mid_dwell = app.render_frame()
+    assert frame_mid_dwell.shape == (720, 1280, 3) and frame_mid_dwell.dtype == np.uint8
+
+    # Complete 0.55 s stationary hold -> snaps to RECTANGLE before button release!
+    assert app.tick(t + 0.58)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, int(round(rect_pts[-1, 0])), int(round(rect_pts[-1, 1])), timestamp=t + 0.60)
+    assert len(app.records) == 1
+    assert app.records[0].fit.shape_type == ShapeType.RECTANGLE
+    assert app.records[0].trigger_label.startswith("HOLD")
+
+    # 2. Strict Hold-Only mode (`H` toggle): quick release without 0.55 s hold stays raw `NONE`
+    app.handle_key(ord("h"))
+    assert not app.classify_on_release
+    line_pts = _make_line((740.0, 260.0), (1080.0, 260.0), n=30)  # drawn on right pane!
+    t2 = 10.0
+    app.handle_mouse(cv2.EVENT_LBUTTONDOWN, int(line_pts[0, 0]), int(line_pts[0, 1]), timestamp=t2)
+    for x, y in line_pts[1:]:
+        t2 += 0.008
+        app.handle_mouse(cv2.EVENT_MOUSEMOVE, int(round(x)), int(round(y)), timestamp=t2)
+    app.handle_mouse(cv2.EVENT_LBUTTONUP, int(line_pts[-1, 0]), int(line_pts[-1, 1]), timestamp=t2 + 0.02)
+    assert len(app.records) == 2
+    assert app.records[-1].trigger_label == "NO-HOLD (RAW)"
+    assert app.records[-1].fit.shape_type == ShapeType.NONE
+
+    # 3. Exercise all synthetic sample kinds (`N`), threshold tuning (`[`, `]`, `-`, `+`), colors, view, undo, clear
+    for _ in range(7):
+        app.handle_key(ord("n"))
+    assert len(app.records) == 9
+    app.handle_key(ord("["))
+    app.handle_key(ord("]"))
+    app.handle_key(ord("-"))
+    app.handle_key(ord("+"))
+    app.handle_key(ord("3"))
+    app.handle_key(ord("d"))
+    app.handle_key(ord("v"))
+    rendered = app.render_frame()
+    assert rendered.shape == (720, 1280, 3)
+    app.handle_key(ord("z"))
+    assert len(app.records) == 8
+    app.handle_key(ord("c"))
+    assert len(app.records) == 0
+    assert not app.handle_key(ord("q"))
+
+    # 4. Direct entry-point & subprocess `python -m src.shapes.demo --self-test` verification
+    assert demo_main(["--self-test"]) == 0
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.shapes.demo", "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "[OK] ShapesDemoApp headless self-test passed" in proc.stdout

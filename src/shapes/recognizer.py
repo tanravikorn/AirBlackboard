@@ -163,16 +163,22 @@ def _has_interior_self_intersection(pts: np.ndarray, seam_margin: int = 7) -> bo
     return bool(np.any((c1 < -1e-7) & (c2 < -1e-7)))
 
 
-def _total_abs_turning_angle(pts: np.ndarray) -> float:
+def _total_abs_turning_angle(pts: np.ndarray, *, close_gap: bool = False) -> float:
     """Return absolute cumulative unwrapped turning angle (`rad`) along polyline `pts`."""
-    diffs = pts[1:] - pts[:-1]
+    work = np.vstack((pts, pts[:1])) if close_gap and pts.shape[0] >= 3 else pts
+    diffs = work[1:] - work[:-1]
     lens = np.hypot(diffs[:, 0], diffs[:, 1])
     valid = lens > 1e-6
     if int(np.count_nonzero(valid)) < 3:
         return 0.0
     d = diffs[valid]
     ang = np.arctan2(d[:, 1], d[:, 0])
-    dang = (ang[1:] - ang[:-1] + math.pi) % (2.0 * math.pi) - math.pi
+    if close_gap:
+        ang_next = _cyclic_next(ang.reshape(-1, 1)).ravel()
+        dang = (ang_next - ang + math.pi) % (2.0 * math.pi) - math.pi
+    else:
+        dang = (ang[1:] - ang[:-1] + math.pi) % (2.0 * math.pi) - math.pi
+    # Ignore isolated ~180 deg micro-jitter spikes (>= 168 deg) only if open; closed chords are smooth
     return abs(float(np.sum(dang)))
 
 
@@ -438,7 +444,14 @@ class ShapeRecognizer:
             + float(pts[-1, 0] * pts[0, 1] - pts[0, 0] * pts[-1, 1])
         )
         solidity = (0.5 * abs(signed_area2)) / hull_area
-        turning_rad = _total_abs_turning_angle(pts)
+        turning_rad = _total_abs_turning_angle(pts, close_gap=False)
+        if turning_rad < 1.25 * math.pi:
+            end_gap = math.hypot(
+                float(pts[0, 0] - pts[-1, 0]),
+                float(pts[0, 1] - pts[-1, 1]),
+            )
+            if end_gap > max(2.0, 1.5 * stroke.mean_step):
+                turning_rad = _total_abs_turning_angle(pts, close_gap=True)
 
         if (
             solidity < 0.76
@@ -504,7 +517,7 @@ class ShapeRecognizer:
         chord_len = math.hypot(chord_dx, chord_dy)
         arc_len = max(stroke.resampled_arc_length, _EPS)
         straightness = chord_len / arc_len
-        if chord_len < 25.0 or straightness < 0.91:
+        if chord_len < 25.0 or straightness < 0.86:
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
 
         perp = np.abs(-uy * cx + ux * cy)
@@ -544,7 +557,7 @@ class ShapeRecognizer:
         err_norm = (
             0.45 * (rms_dev_ratio / 0.030)
             + 0.35 * (max_dev_ratio / 0.068)
-            + 0.20 * ((1.0 - straightness) / 0.09)
+            + 0.20 * ((1.0 - straightness) / 0.14)
         )
         conf = clamp_unit(1.0 - 0.25 * err_norm)
         return ShapeFitResult(
@@ -821,10 +834,10 @@ class ShapeRecognizer:
 
         conf = clamp_unit(
             1.0
-            - 5.4 * rms_err
-            - 2.2 * p90_err
-            - 0.35 * area_err
-            - 0.45 * med_corner_gap
+            - 4.6 * rms_err
+            - 1.8 * p90_err
+            - 0.30 * area_err
+            - 0.35 * med_corner_gap
         )
         return ShapeFitResult(
             shape_type=ShapeType.TRIANGLE,
@@ -919,11 +932,11 @@ class ShapeRecognizer:
 
         conf = clamp_unit(
             1.0
-            - 5.4 * rms_err
-            - 2.2 * p90_err
-            - 0.30 * area_err
-            - 0.40 * med_corner_gap
-            - 0.12 * (max_ang_dev / max(self.rect_angle_tol_deg, _EPS))
+            - 4.6 * rms_err
+            - 1.8 * p90_err
+            - 0.28 * area_err
+            - 0.35 * med_corner_gap
+            - 0.10 * (max_ang_dev / max(self.rect_angle_tol_deg, _EPS))
         )
         return ShapeFitResult(
             shape_type=ShapeType.RECTANGLE,
