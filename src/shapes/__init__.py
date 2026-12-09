@@ -3,7 +3,8 @@ src.shapes - Dev 3 Module: GoodNotes Hold-to-Snap Auto-Shape Recognition Engine.
 
 Branch: `feat/shapes`
 Tickets: [T12], [T13], [T14], [T15]
-Exports: PreprocessedStroke, StrokePreprocessor, StrokeTopology, ShapeRecognizer.
+Exports: PreprocessedStroke, StrokePreprocessor, StrokeTopology, ShapeRecognizer,
+         SnapController, SnapState.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .preprocessor import PreprocessedStroke, StrokePreprocessor, StrokeTopology
+from .snap_controller import SnapController, SnapState
 
 if TYPE_CHECKING:
     from .recognizer import ShapeRecognizer
@@ -18,6 +20,8 @@ if TYPE_CHECKING:
 __all__: list[str] = [
     "PreprocessedStroke",
     "ShapeRecognizer",
+    "SnapController",
+    "SnapState",
     "StrokePreprocessor",
     "StrokeTopology",
 ]
