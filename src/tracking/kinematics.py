@@ -334,6 +334,12 @@ def generate_simulated_hand_pose(t: float, width: int, height: int) -> Hand3DPos
         base_3d[pip] = base_3d[mcp] + span * 0.40
         base_3d[dip] = base_3d[mcp] + span * 0.75
 
+    # During active draw phase, curl middle/ring/pinky into 1-finger pointing pose (1F_2F)
+    if is_pinching:
+        base_3d[MIDDLE_PIP] = [0.0, 0.128, 0.018]
+        base_3d[MIDDLE_DIP] = [0.0, 0.112, 0.036]
+        base_3d[MIDDLE_TIP] = [0.0, 0.096, 0.022]
+
     # Thumb intermediate joints
     base_3d[THUMB_CMC] = [-0.020, 0.030, 0.0]
     base_3d[THUMB_MCP] = [-0.035, 0.060, 0.0]
