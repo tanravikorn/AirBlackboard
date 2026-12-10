@@ -13,7 +13,7 @@
 - **Vector Canvas & Partial Eraser:** Draw, erase specific stroke segments, and Undo/Redo cleanly.
 - **Lasso Selection:** Circle drawn strokes or shapes to move, resize, or delete them with one hand.
 - **Auto-Shape Snapping:** Hold still briefly after drawing to snap rough sketches into clean Lines, Triangles, Rectangles/Squares, or Circles/Ellipses.
-- **Clean Composite Capture:** Save PNG snapshots combining the webcam feed and your drawings without HUD or toolbar clutter.
+- **Clean Composite Capture:** Save PNG snapshots combining the webcam feed and your drawings without HUD or toolbar clutter — hands-free too: show an open palm, then make a fist to start a 3 s photo timer.
 - **Expression Face Emoji (Optional):** Overlay real-time color emojis matched to facial expressions.
 
 ---

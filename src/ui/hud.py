@@ -124,9 +124,11 @@ HELP_LINES: Tuple[str, ...] = (
     "  Pinch thumb + middle: instant eraser",
     "  Hold pinch still ~0.5 s: Hold-to-Snap shape",
     "  Lasso: drag handles to resize, inside to move, x to delete",
+    "  Open palm, then fist: take a photo (3 s timer)",
+    "  Open hand (5 fingers) swipe left / right: undo / redo",
     "",
     "KEYS:",
-    "  1-7 Color   E Eraser   L Lasso   +/- Size",
+    "  1-8 Color   P Pen   E Eraser   L Lasso   +/- Size",
     "  Z / Y Undo / Redo   C Clear   S Save PNG (3 s timer)",
     "  A Auto-shape   F Face emoji   T View mode",
     "  M Tracker mode (Kalman / 1-Euro / Raw)",
@@ -696,6 +698,8 @@ class HUDOverlay:
             x += _text_w(label, ls) + 7
             if sw is not None:
                 cv2.circle(frame, (x + 5, cy), 5, sw, -1, AA)
+                if sum(sw) < 150:  # dark ink (black): light ring so it shows on the dark bar
+                    cv2.circle(frame, (x + 5, cy), 6, TEXT_DIM, 1, AA)
                 x += 16
             _text(frame, value, (x, baseline), scale, color)
             x += _text_w(value, scale) + gap

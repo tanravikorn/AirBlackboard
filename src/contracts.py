@@ -74,10 +74,11 @@ PALETTE: Dict[str, Tuple[int, int, int]] = {
     "red": (40, 40, 240),
     "blue": (240, 120, 30),
     "white": (255, 255, 255),
+    "black": (0, 0, 0),
     "eraser": (0, 0, 0),
 }
 
-# Ordered 7 toolbar colors mapped to hotkeys 1-7
+# Ordered 8 toolbar colors mapped to hotkeys 1-8
 COLOR_ORDER: Tuple[str, ...] = (
     "cyan",
     "green",
@@ -86,6 +87,7 @@ COLOR_ORDER: Tuple[str, ...] = (
     "red",
     "blue",
     "white",
+    "black",
 )
 
 
