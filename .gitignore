@@ -23,7 +23,6 @@ htmlcov/
 captures/
 *.png
 models/*.tmp
-models/*.onnx
 models/face_landmarker.task
 
 # OS & IDE files

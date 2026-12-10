@@ -29,7 +29,7 @@ import numpy as np
 
 from src.contracts import FaceEmojiState
 from src.face.emoji_renderer import PillowEmojiRenderer
-from src.face.hsemotion import DEFAULT_HSEMOTION_MODEL_PATH, HSEmotionClassifier
+from src.face.expression_classifier import FER_MODEL_PATH, ExpressionClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +39,6 @@ SETUP_HINT = "python scripts/setup_models.py --with-face"
 
 DEFAULT_INFER_EVERY = 2
 DEFAULT_EMOJI_SCALE = 1.15
-
-BACKEND_BLENDSHAPES = "blendshapes"
-BACKEND_HSEMOTION = "hsemotion"
-BACKEND_HYBRID = "hybrid"
-FACE_BACKENDS: Tuple[str, ...] = (BACKEND_BLENDSHAPES, BACKEND_HSEMOTION, BACKEND_HYBRID)
 
 # MediaPipe FaceMesh outer eye corners (subject's right / left eye).
 RIGHT_EYE_OUTER = 33
@@ -72,6 +67,9 @@ PUCKER_MIN = 0.55
 # Raised inner brows alone (max 0.5) never reach the threshold; they only help a frown.
 SAD_SCORE_MIN = 0.6
 SAD_BROW_WEIGHT = 0.5
+# Optional CNN (expression_classifier.py): smoothed P(sad) above this also means sad.
+SAD_PROB_MIN = 0.45
+SAD_PROB_SMOOTHING = 0.5  # EMA weight of the newest P(sad), damps single-frame flicker
 
 
 def _score(scores: Mapping[str, Any], name: str) -> float:
@@ -86,13 +84,16 @@ def _clamp01(value: float) -> float:
     return float(min(max(value, 0.0), 1.0))
 
 
-def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
+def map_blendshapes(scores: Mapping[str, Any], sad_prob: Optional[float] = None) -> Tuple[str, str, float]:
     """
     Pure blendshape -> (expression, emoji_char, confidence) mapper.
 
     Rules are checked in priority order; the first match wins:
     surprise (jawOpen) > smile > wink (asymmetric blink) > angry (brows down)
     > sad (mouth frown, helped by raised inner brows) > pucker > neutral.
+
+    `sad_prob` is the optional CNN's P(sad); above `SAD_PROB_MIN` it also
+    triggers sad, since blendshapes barely move on a sad face.
     """
     jaw = _score(scores, "jawOpen")
     smile = _score(scores, "mouthSmileLeft") + _score(scores, "mouthSmileRight")
@@ -102,6 +103,7 @@ def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
     pucker = _score(scores, "mouthPucker")
     sad = (_score(scores, "mouthFrownLeft") + _score(scores, "mouthFrownRight")
            + SAD_BROW_WEIGHT * _score(scores, "browInnerUp"))
+    cnn_sad = _score({"p": sad_prob}, "p") if sad_prob is not None else 0.0
 
     if jaw > JAW_OPEN_MIN:
         expr, conf = "surprise", jaw
@@ -113,47 +115,16 @@ def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
         expr, conf = "wink", abs(blink_l - blink_r)
     elif brow > BROW_DOWN_SUM_MIN:
         expr, conf = "angry", brow / 2.0
-    elif sad > SAD_SCORE_MIN:
-        expr, conf = "sad", sad / (2.0 + SAD_BROW_WEIGHT)
+    elif sad > SAD_SCORE_MIN or cnn_sad > SAD_PROB_MIN:
+        expr, conf = "sad", max(sad / (2.0 + SAD_BROW_WEIGHT), cnn_sad)
     elif pucker > PUCKER_MIN:
         expr, conf = "pucker", pucker
     else:
         closeness = max(jaw / JAW_OPEN_MIN, smile / SMILE_SUM_MIN,
                         brow / BROW_DOWN_SUM_MIN, sad / SAD_SCORE_MIN,
-                        pucker / PUCKER_MIN)
+                        cnn_sad / SAD_PROB_MIN, pucker / PUCKER_MIN)
         expr, conf = "neutral", 1.0 - closeness
     return expr, EXPRESSION_EMOJI[expr], _clamp01(conf)
-
-
-def map_blendshape_overrides(scores: Mapping[str, Any]) -> Optional[Tuple[str, str, float]]:
-    """Detect high-signal MediaPipe muscle gestures for Hybrid mode overrides.
-
-    Checks `surprise` (`jawOpen`) > `wink` (asymmetric blink) > `pucker`
-    (`mouthPucker`). Returns `None` when none of these gestures are active so
-    the HSEmotion ONNX classifier handles nuanced emotions.
-
-    Args:
-        scores: MediaPipe blendshape category-to-score mapping.
-
-    Returns:
-        `(expression, emoji_char, confidence)` tuple, or `None` if no override fires.
-    """
-    jaw = _score(scores, "jawOpen")
-    if jaw > JAW_OPEN_MIN:
-        return "surprise", EXPRESSION_EMOJI["surprise"], _clamp01(jaw)
-
-    blink_l = _score(scores, "eyeBlinkLeft")
-    blink_r = _score(scores, "eyeBlinkRight")
-    if (blink_l > WINK_CLOSED_MIN and blink_r < WINK_OPEN_MAX) or (
-        blink_r > WINK_CLOSED_MIN and blink_l < WINK_OPEN_MAX
-    ):
-        return "wink", EXPRESSION_EMOJI["wink"], _clamp01(abs(blink_l - blink_r))
-
-    pucker = _score(scores, "mouthPucker")
-    if pucker > PUCKER_MIN:
-        return "pucker", EXPRESSION_EMOJI["pucker"], _clamp01(pucker)
-
-    return None
 
 
 def face_geometry(
@@ -204,15 +175,8 @@ def face_geometry(
 _UNDETECTED = FaceEmojiState(detected=False)
 
 
-def _normalize_backend(backend: str) -> str:
-    norm = str(backend).strip().lower()
-    if norm not in FACE_BACKENDS:
-        raise ValueError(f"Unknown face backend {backend!r}; expected one of {FACE_BACKENDS}")
-    return norm
-
-
 class FaceEmojiEngine:
-    """MediaPipe FaceLandmarker + switchable Blendshapes/HSEmotion/Hybrid -> emoji."""
+    """MediaPipe FaceLandmarker blendshapes -> emoji, satisfying `FaceEmojiProtocol`."""
 
     def __init__(
         self,
@@ -224,20 +188,19 @@ class FaceEmojiEngine:
         min_detection_confidence: float = 0.5,
         min_presence_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
-        backend: Optional[str] = None,
-        hsemotion_model_path: Union[str, Path] = DEFAULT_HSEMOTION_MODEL_PATH,
-        hsemotion_classifier: Optional[Any] = None,
+        expression_model_path: Optional[Union[str, Path]] = FER_MODEL_PATH,
+        classifier: Optional[ExpressionClassifier] = None,
     ) -> None:
-        if backend is None:
-            requested_backend = (
-                BACKEND_BLENDSHAPES
-                if (landmarker is not None and hsemotion_classifier is None)
-                else BACKEND_HYBRID
-            )
-        else:
-            requested_backend = _normalize_backend(backend)
-
+        """
+        `expression_model_path` (or an injected `classifier`) adds the optional
+        sad-face CNN; None or a missing file means blendshape rules only. An
+        injected `landmarker` skips the default CNN unless `classifier` is given.
+        """
         self.infer_every = max(int(infer_every), 1)
+        self._sad_prob: Optional[float] = None
+        self.classifier: Optional[ExpressionClassifier] = classifier
+        if classifier is None and landmarker is None and expression_model_path is not None:
+            self.classifier = ExpressionClassifier(expression_model_path)
         self.emoji_scale = float(emoji_scale)
         self._renderer = renderer
         self._landmarker: Optional[Any] = None
@@ -247,49 +210,39 @@ class FaceEmojiEngine:
         self.disabled_reason: Optional[str] = None
         self.model_path: Optional[Path] = None
 
-        self._hsemotion_model_path: Union[str, Path] = hsemotion_model_path
-        self._hsemotion: Optional[Any] = hsemotion_classifier
-        self._backend: str = BACKEND_BLENDSHAPES
-        self.hsemotion_disabled_reason: Optional[str] = None
-
         if landmarker is not None:  # dependency injection (tests / shared instance)
             self._landmarker = landmarker
-        else:
-            candidate = Path(model_path)
-            resolved = candidate if candidate.is_absolute() or candidate.is_file() else _REPO_ROOT / candidate
-            self.model_path = resolved
-            if not resolved.is_file():
-                self._disable(
-                    f"Face emoji disabled: model not found at {resolved}. "
-                    f"Run `{SETUP_HINT}` to enable it."
-                )
-            else:
-                try:
-                    from mediapipe.tasks import python as mp_python
-                    from mediapipe.tasks.python import vision as mp_vision
+            return
 
-                    options = mp_vision.FaceLandmarkerOptions(
-                        # Bytes via Python's file API so non-ASCII Windows paths work.
-                        base_options=mp_python.BaseOptions(model_asset_buffer=resolved.read_bytes()),
-                        running_mode=mp_vision.RunningMode.VIDEO,
-                        num_faces=1,
-                        output_face_blendshapes=True,
-                        min_face_detection_confidence=float(min_detection_confidence),
-                        min_face_presence_confidence=float(min_presence_confidence),
-                        min_tracking_confidence=float(min_tracking_confidence),
-                    )
-                    self._landmarker = mp_vision.FaceLandmarker.create_from_options(options)
-                except Exception as exc:  # corrupt model, MediaPipe/runtime problems
-                    self._disable(
-                        f"Face emoji disabled: could not load {resolved} ({exc}). "
-                        f"Re-download it with `{SETUP_HINT} --force`."
-                    )
+        candidate = Path(model_path)
+        resolved = candidate if candidate.is_absolute() or candidate.is_file() else _REPO_ROOT / candidate
+        self.model_path = resolved
+        if not resolved.is_file():
+            self._disable(
+                f"Face emoji disabled: model not found at {resolved}. "
+                f"Run `{SETUP_HINT}` to enable it."
+            )
+            return
+        try:
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision as mp_vision
 
-        if self.enabled:
-            if requested_backend != BACKEND_BLENDSHAPES:
-                self.set_backend(requested_backend)
-        else:
-            self._backend = requested_backend
+            options = mp_vision.FaceLandmarkerOptions(
+                # Bytes via Python's file API so non-ASCII Windows paths work.
+                base_options=mp_python.BaseOptions(model_asset_buffer=resolved.read_bytes()),
+                running_mode=mp_vision.RunningMode.VIDEO,
+                num_faces=1,
+                output_face_blendshapes=True,
+                min_face_detection_confidence=float(min_detection_confidence),
+                min_face_presence_confidence=float(min_presence_confidence),
+                min_tracking_confidence=float(min_tracking_confidence),
+            )
+            self._landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+        except Exception as exc:  # corrupt model, MediaPipe/runtime problems
+            self._disable(
+                f"Face emoji disabled: could not load {resolved} ({exc}). "
+                f"Re-download it with `{SETUP_HINT} --force`."
+            )
 
     def _disable(self, reason: str) -> None:
         self.disabled_reason = reason
@@ -299,59 +252,6 @@ class FaceEmojiEngine:
     @property
     def enabled(self) -> bool:
         return self._landmarker is not None
-
-    @property
-    def backend(self) -> str:
-        """Active emotion backend (`'blendshapes'`, `'hsemotion'`, or `'hybrid'`)."""
-        return self._backend
-
-    @property
-    def hsemotion_available(self) -> bool:
-        """Whether the HSEmotion ONNX classifier is loaded and enabled."""
-        return self._hsemotion is not None and bool(getattr(self._hsemotion, "enabled", False))
-
-    def set_backend(self, backend: str) -> bool:
-        """Switch active emotion backend, falling back cleanly if ONNX is missing.
-
-        Args:
-            backend: Target backend (`'blendshapes'`, `'hsemotion'`, or `'hybrid'`).
-
-        Returns:
-            `True` if the requested backend is now active; `False` if HSEmotion
-            could not be enabled (falls back to `'blendshapes'`).
-        """
-        target = _normalize_backend(backend)
-        if target == BACKEND_BLENDSHAPES:
-            if self._hsemotion is not None and hasattr(self._hsemotion, "reset"):
-                self._hsemotion.reset()
-            self._backend = BACKEND_BLENDSHAPES
-            return True
-
-        if self._hsemotion is None:
-            self._hsemotion = HSEmotionClassifier(model_path=self._hsemotion_model_path)
-        if not getattr(self._hsemotion, "enabled", False):
-            self.hsemotion_disabled_reason = getattr(
-                self._hsemotion, "disabled_reason", "HSEmotion classifier unavailable."
-            )
-            self._backend = BACKEND_BLENDSHAPES
-            return False
-
-        if hasattr(self._hsemotion, "reset"):
-            self._hsemotion.reset()
-        self.hsemotion_disabled_reason = None
-        self._backend = target
-        return True
-
-    def cycle_backend(self) -> Tuple[str, bool]:
-        """Cycle through `blendshapes` -> `hsemotion` -> `hybrid`.
-
-        Returns:
-            `(active_backend, switched_ok)` tuple.
-        """
-        idx = FACE_BACKENDS.index(self._backend)
-        target = FACE_BACKENDS[(idx + 1) % len(FACE_BACKENDS)]
-        ok = self.set_backend(target)
-        return self._backend, ok
 
     @property
     def renderer(self) -> PillowEmojiRenderer:
@@ -392,34 +292,16 @@ class FaceEmojiEngine:
         result = self._landmarker.detect_for_video(image, timestamp_ms)
         faces = getattr(result, "face_landmarks", None) or []
         if not faces:
-            if self._hsemotion is not None and hasattr(self._hsemotion, "reset"):
-                self._hsemotion.reset()
+            self._sad_prob = None
             return _UNDETECTED
 
         h, w = frame_bgr.shape[:2]
         pts = np.array([(lm.x * w, lm.y * h) for lm in faces[0]], dtype=np.float64)
         bbox, center, size, roll = face_geometry(pts, (h, w))
 
-        pred: Optional[Tuple[str, str, float]] = None
         shapes = getattr(result, "face_blendshapes", None) or []
         scores = {c.category_name: c.score for c in shapes[0]} if shapes else {}
-        hse_ready = self._hsemotion is not None and bool(getattr(self._hsemotion, "enabled", False))
-
-        if self._backend == BACKEND_HYBRID:
-            override = map_blendshape_overrides(scores)
-            if override is not None:
-                if self._hsemotion is not None and hasattr(self._hsemotion, "reset"):
-                    self._hsemotion.reset()
-                pred = override
-            elif hse_ready:
-                pred = self._hsemotion.predict(frame_bgr, bbox)
-        elif self._backend == BACKEND_HSEMOTION and hse_ready:
-            pred = self._hsemotion.predict(frame_bgr, bbox)
-
-        if pred is not None:
-            expression, emoji, confidence = pred
-        else:
-            expression, emoji, confidence = map_blendshapes(scores)
+        expression, emoji, confidence = map_blendshapes(scores, self._update_sad_prob(frame_bgr, pts))
         return FaceEmojiState(
             detected=True,
             bbox=bbox,
@@ -430,6 +312,18 @@ class FaceEmojiEngine:
             emoji_char=emoji,
             confidence=confidence,
         )
+
+    def _update_sad_prob(self, frame_bgr: np.ndarray, landmarks_px: np.ndarray) -> Optional[float]:
+        """Run the optional CNN and return its EMA-smoothed P(sad), or None."""
+        if self.classifier is None or not self.classifier.enabled:
+            return None
+        probs = self.classifier.predict(frame_bgr, landmarks_px)
+        if probs is None:
+            return self._sad_prob
+        p = probs.get("sad", 0.0)
+        prev = self._sad_prob
+        self._sad_prob = p if prev is None else SAD_PROB_SMOOTHING * p + (1 - SAD_PROB_SMOOTHING) * prev
+        return self._sad_prob
 
     # ----------------------------------------------------------------- render
     def render(self, frame_bgr: np.ndarray, state: FaceEmojiState) -> np.ndarray:
@@ -445,20 +339,14 @@ class FaceEmojiEngine:
         )
 
     def close(self) -> None:
-        """Release the FaceLandmarker and optional HSEmotion session; idempotent."""
+        """Release the FaceLandmarker; safe to call more than once."""
         landmarker, self._landmarker = self._landmarker, None
-        hse, self._hsemotion = self._hsemotion, None
         self._last_state = _UNDETECTED
         if landmarker is not None:
             try:
                 landmarker.close()
             except Exception as exc:
                 logger.debug("FaceLandmarker close failed: %s", exc)
-        if hse is not None and hasattr(hse, "close"):
-            try:
-                hse.close()
-            except Exception as exc:
-                logger.debug("HSEmotionClassifier close failed: %s", exc)
 
     def __enter__(self) -> "FaceEmojiEngine":
         return self
