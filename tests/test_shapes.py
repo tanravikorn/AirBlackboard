@@ -60,13 +60,20 @@ from src.contracts import (
     TrackingStatus,
 )
 from src.shapes import (
+    CandidateDebug,
+    ClosedShapeProbs,
     PreprocessedStroke,
+    ShapeDebugInfo,
+    ShapeMLClassifier,
     ShapeRecognizer,
     SnapController,
     SnapState,
     StrokePreprocessor,
     StrokeTopology,
+    draw_shape_debug_card,
+    format_shape_debug_line,
 )
+from src.shapes.ml_classifier import FEATURE_DIM, extract_closed_shape_features
 
 
 # ---------------------------------------------------------------------------
@@ -2206,3 +2213,540 @@ def test_t12_to_t15_end_to_end_60fps_pipeline_performance():
     assert track_ms_per_frame < 0.05, f"TRACKING_STROKE per-frame overhead too high: {track_ms_per_frame:.4f} ms"
     assert snap_ms_per_trigger < 2.0, f"Hold-to-Snap trigger frame too slow: {snap_ms_per_trigger:.4f} ms"
     assert resize_ms_per_frame < 0.05, f"SNAPPED_ADJUSTING resize overhead too high: {resize_ms_per_frame:.4f} ms"
+
+
+# ===========================================================================
+# Hybrid ML + Geometry Shape Disambiguation Verification Suite
+# ===========================================================================
+
+def _make_superellipse(
+    center: Tuple[float, float],
+    rx: float,
+    ry: float,
+    p: float,
+    n: int = 96,
+    angle_deg: float = 0.0,
+) -> np.ndarray:
+    """Generate a superellipse `|x/rx|^p + |y/ry|^p = 1` (`p=2` ellipse, `p>=3.2` squircle)."""
+    th = np.linspace(0.0, 2.0 * math.pi, n)
+    ct, st = np.cos(th), np.sin(th)
+    x = rx * np.sign(ct) * (np.abs(ct) ** (2.0 / p))
+    y = ry * np.sign(st) * (np.abs(st) ** (2.0 / p))
+    pts = np.column_stack((center[0] + x, center[1] + y))
+    return _rotate_points(pts, angle_deg, center=center) if abs(angle_deg) > 1e-6 else pts
+
+
+def test_ml_classifier_is_pure_numpy_and_cv2_free():
+    """Importing and instantiating ShapeMLClassifier must never load cv2, scipy, mediapipe, or PIL."""
+    code = (
+        "import sys; "
+        "from src.shapes import ClosedShapeProbs, ShapeMLClassifier; "
+        "clf = ShapeMLClassifier(); "
+        "assert clf.model_source == 'embedded_mlp'; "
+        "forbidden = {'cv2', 'scipy', 'mediapipe', 'PIL', 'src.legacy_canvas'}; "
+        "loaded = forbidden.intersection(sys.modules); "
+        "assert not loaded, f'Unexpected heavy imports: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_ml_classifier_simplex_invariance_and_immutability():
+    """ShapeMLClassifier produces valid simplex probabilities, never mutates input, and is invariant."""
+    pre = StrokePreprocessor(num_points=64)
+    clf = ShapeMLClassifier()
+
+    base_rect = _make_rounded_polygon(
+        [(220.0, 160.0), (420.0, 160.0), (420.0, 320.0), (220.0, 320.0)],
+        corner_blend_frac=0.22,
+        points_per_edge=20,
+    )
+    st_base = pre.preprocess(base_rect)
+    pts_copy = st_base.points.copy()
+    probs_base = clf.predict_proba(st_base.points)
+    probs_call = clf(st_base.points)
+
+    # Zero caller mutation & determinism
+    np.testing.assert_array_equal(st_base.points, pts_copy)
+    assert probs_base == probs_call
+    assert isinstance(probs_base, ClosedShapeProbs)
+
+    # Valid probability simplex
+    total_p = (
+        probs_base.circle_ellipse
+        + probs_base.rectangle
+        + probs_base.triangle
+        + probs_base.none
+    )
+    assert math.isclose(total_p, 1.0, abs_tol=1e-6)
+    assert probs_base.best_class == "RECTANGLE"
+    assert probs_base.rectangle > 0.85
+    assert probs_base.prob_for_shape(ShapeType.RECTANGLE) == probs_base.rectangle
+    assert probs_base.prob_for_shape(ShapeType.CIRCLE) == probs_base.circle_ellipse
+    assert probs_base.prob_for_shape(ShapeType.ELLIPSE) == probs_base.circle_ellipse
+    assert probs_base.prob_for_shape(ShapeType.TRIANGLE) == probs_base.triangle
+    assert probs_base.prob_for_shape(ShapeType.NONE) == probs_base.none
+    assert probs_base.prob_for_shape(ShapeType.LINE) == 0.0
+
+    # Rotation + uniform scale + translation invariance
+    transformed = _rotate_points(base_rect, 137.0, center=(320.0, 240.0)) * 1.65 + np.array([150.0, -80.0])
+    f_base = extract_closed_shape_features(st_base.points)
+    f_trans = extract_closed_shape_features(pre.preprocess(transformed).points)
+    assert float(np.max(np.abs(f_base - f_trans))) < 1e-6
+    probs_trans = clf.predict_proba(pre.preprocess(transformed).points)
+    assert probs_trans.best_class == "RECTANGLE"
+    assert abs(probs_trans.rectangle - probs_base.rectangle) < 1e-3
+
+    # CW vs CCW reversal invariance
+    f_rev = extract_closed_shape_features(pre.preprocess(base_rect[::-1]).points)
+    assert float(np.max(np.abs(f_base - f_rev))) < 1e-6
+    probs_rev = clf.predict_proba(pre.preprocess(base_rect[::-1]).points)
+    assert probs_rev.best_class == "RECTANGLE"
+
+    # Start-point cyclic shift invariance
+    rolled = np.roll(base_rect[:-1], 31, axis=0)
+    rolled = np.vstack((rolled, rolled[:1]))
+    probs_roll = clf.predict_proba(pre.preprocess(rolled).points)
+    assert probs_roll.best_class == "RECTANGLE"
+    assert probs_roll.rectangle > 0.85
+
+    # Verify high-confidence predictions across CIRCLE, ELLIPSE, TRIANGLE
+    p_circ = clf.predict_proba(pre.preprocess(_make_circle(radius=110.0, n=85)).points)
+    p_ell = clf.predict_proba(pre.preprocess(_make_ellipse(rx=150.0, ry=65.0, angle_deg=42.0)).points)
+    p_tri = clf.predict_proba(
+        pre.preprocess(_make_polygon([(200.0, 320.0), (440.0, 320.0), (310.0, 120.0)], points_per_edge=24)).points
+    )
+    assert p_circ.best_class == "CIRCLE_ELLIPSE" and p_circ.circle_ellipse > 0.90
+    assert p_ell.best_class == "CIRCLE_ELLIPSE" and p_ell.circle_ellipse > 0.90
+    assert p_tri.best_class == "TRIANGLE" and p_tri.triangle > 0.90
+
+
+def test_ml_classifier_degenerate_inputs_and_custom_npz_loading(tmp_path):
+    """Degenerate inputs return safe NONE probabilities; custom .npz weights load & validate strictly."""
+    clf = ShapeMLClassifier()
+
+    # Shape validation
+    with pytest.raises(ValueError):
+        extract_closed_shape_features(np.zeros((10, 3)))
+    with pytest.raises(ValueError):
+        extract_closed_shape_features(np.zeros((10,)))
+    with pytest.raises(ValueError):
+        clf.predict_from_features(np.zeros((FEATURE_DIM - 1,)))
+
+    # Degenerate curves: <5 points, collapsed cloud, collinear line, NaN/Inf rows
+    for bad in (
+        np.empty((0, 2), dtype=np.float64),
+        np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]], dtype=np.float64),
+        np.full((30, 2), 100.0, dtype=np.float64),
+        _make_line((100.0, 100.0), (300.0, 180.0), n=64),
+        np.full((20, 2), float("nan"), dtype=np.float64),
+    ):
+        probs = clf.predict_proba(bad)
+        assert probs.best_class == "NONE"
+        assert probs.none == 1.0
+
+    # Non-finite features return NONE safely
+    nan_feat = np.zeros(FEATURE_DIM, dtype=np.float64)
+    nan_feat[0] = float("nan")
+    assert clf.predict_from_features(nan_feat).none == 1.0
+
+    # Export embedded weights into a custom .npz and verify identical predictions
+    custom_npz = tmp_path / "custom_shape_mlp.npz"
+    np.savez_compressed(
+        custom_npz,
+        mean=clf._mean,
+        std=1.0 / clf._inv_std,
+        W1=clf._w1,
+        b1=clf._b1,
+        W2=clf._w2,
+        b2=clf._b2,
+        W3=clf._w3,
+        b3=clf._b3,
+    )
+    clf_custom = ShapeMLClassifier(model_path=custom_npz)
+    assert clf_custom.model_source == f"npz:{custom_npz.name}"
+    sample_pts = StrokePreprocessor().preprocess(_make_circle(radius=100.0, n=80)).points
+    assert clf_custom.predict_proba(sample_pts) == clf.predict_proba(sample_pts)
+
+    # Error handling for missing path, bad extension, missing keys, and non-positive std
+    with pytest.raises(FileNotFoundError):
+        ShapeMLClassifier(model_path=tmp_path / "missing.npz")
+    bad_ext = tmp_path / "weights.txt"
+    bad_ext.write_text("dummy", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ShapeMLClassifier(model_path=bad_ext)
+    bad_keys_npz = tmp_path / "bad_keys.npz"
+    np.savez(bad_keys_npz, mean=np.zeros(FEATURE_DIM))
+    with pytest.raises(ValueError):
+        ShapeMLClassifier(model_path=bad_keys_npz)
+    bad_std_npz = tmp_path / "bad_std.npz"
+    np.savez(
+        bad_std_npz,
+        mean=clf._mean,
+        std=np.zeros(FEATURE_DIM),
+        W1=clf._w1,
+        b1=clf._b1,
+        W2=clf._w2,
+        b2=clf._b2,
+        W3=clf._w3,
+        b3=clf._b3,
+    )
+    with pytest.raises(ValueError):
+        ShapeMLClassifier(model_path=bad_std_npz)
+
+
+def test_hybrid_squircle_vs_circle_and_ellipse_disambiguation():
+    """Hybrid ML+Geometry accurately separates rounded squircles from circles/ellipses."""
+    rec_hybrid = ShapeRecognizer(use_ml_classifier=True)
+    rec_pure = ShapeRecognizer(use_ml_classifier=False)
+    assert rec_hybrid.ml_classifier is not None
+    assert rec_pure.ml_classifier is None
+
+    with pytest.raises(ValueError):
+        ShapeRecognizer(ml_weight=-0.1)
+    with pytest.raises(ValueError):
+        ShapeRecognizer(ml_weight=1.1)
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Superellipse squircles (p in {3.4, 4.0}) & heavily rounded rectangles (blend=0.26)
+    squircle_hits = 0
+    squircle_total = 30
+    for i in range(squircle_total):
+        ang = float(rng.uniform(0.0, 360.0))
+        if i < 20:
+            rx = float(rng.uniform(85.0, 145.0))
+            ry = rx * float(rng.uniform(0.65, 1.0))
+            p_exp = 3.4 if i < 10 else 4.0
+            pts = _make_superellipse((320.0, 240.0), rx, ry, p=p_exp, angle_deg=ang)
+        else:
+            w = float(rng.uniform(130.0, 230.0))
+            h = w * float(rng.uniform(0.60, 1.0))
+            base = _make_rounded_polygon(
+                [(320.0 - w / 2, 240.0 - h / 2), (320.0 + w / 2, 240.0 - h / 2),
+                 (320.0 + w / 2, 240.0 + h / 2), (320.0 - w / 2, 240.0 + h / 2)],
+                corner_blend_frac=0.26,
+            )
+            pts = _rotate_points(base, ang, center=(320.0, 240.0))
+        noisy = pts + rng.normal(0.0, 1.4, size=pts.shape)
+        fit = rec_hybrid.recognize(noisy)
+        if fit.shape_type == ShapeType.RECTANGLE and fit.confidence >= 0.75:
+            squircle_hits += 1
+
+    assert squircle_hits / squircle_total >= 0.95, (
+        f"Hybrid squircle accuracy too low: {squircle_hits}/{squircle_total}"
+    )
+
+    # 2. True noisy circles & ellipses (p=2.0 and slightly imperfect p=2.15) remain CIRCLE/ELLIPSE
+    conic_hits = 0
+    conic_total = 24
+    for i in range(conic_total):
+        rx = float(rng.uniform(80.0, 150.0))
+        is_circle = i % 2 == 0
+        ry = rx * float(rng.uniform(0.92, 1.0) if is_circle else rng.uniform(0.45, 0.72))
+        ang = float(rng.uniform(0.0, 360.0))
+        p_exp = 2.0 if i < 16 else 2.15
+        pts = _make_superellipse((320.0, 240.0), rx, ry, p=p_exp, angle_deg=ang)
+        noisy = pts + rng.normal(0.0, 1.6, size=pts.shape)
+        fit = rec_hybrid.recognize(noisy)
+        expected = ShapeType.CIRCLE if is_circle else ShapeType.ELLIPSE
+        if fit.shape_type == expected and fit.confidence >= 0.75:
+            conic_hits += 1
+
+    assert conic_hits / conic_total >= 0.95, (
+        f"Hybrid circle/ellipse accuracy too low: {conic_hits}/{conic_total}"
+    )
+
+    # 3. Pure-geometry fallback mode still classifies clean primitives cleanly
+    assert rec_pure.recognize(_make_circle(radius=100.0, n=80)).shape_type == ShapeType.CIRCLE
+    assert (
+        rec_pure.recognize(
+            _make_polygon([(200.0, 150.0), (420.0, 150.0), (420.0, 310.0), (200.0, 310.0)])
+        ).shape_type
+        == ShapeType.RECTANGLE
+    )
+
+
+def test_hybrid_rejects_hard_closed_scribbles():
+    """Hybrid ML+Geometry rejects pentagons, hexagons, stars, D-shapes, kidneys, and skewed parallelograms."""
+    rec = ShapeRecognizer(use_ml_classifier=True)
+    rng = np.random.default_rng(707)
+    false_positives = 0
+    total = 0
+
+    for _ in range(8):
+        s = float(rng.uniform(90.0, 145.0))
+        # Regular pentagon & hexagon
+        for k_sides in (5, 6):
+            ang = np.linspace(0.0, 2.0 * math.pi, k_sides, endpoint=False)
+            verts = [(320.0 + s * math.cos(a), 240.0 + s * math.sin(a)) for a in ang]
+            pts = _rotate_points(_make_polygon(verts, points_per_edge=14), float(rng.uniform(0, 360)))
+            pts = pts + rng.normal(0.0, 1.4, size=pts.shape)
+            total += 1
+            if rec.recognize(pts).shape_type != ShapeType.NONE:
+                false_positives += 1
+
+        # 5-point star
+        ang10 = np.linspace(0.0, 2.0 * math.pi, 10, endpoint=False)
+        star_verts = [
+            (320.0 + (s if j % 2 == 0 else 0.55 * s) * math.cos(a),
+             240.0 + (s if j % 2 == 0 else 0.55 * s) * math.sin(a))
+            for j, a in enumerate(ang10)
+        ]
+        star_pts = _make_polygon(star_verts, points_per_edge=8) + rng.normal(0.0, 1.2, size=(80, 2))
+        total += 1
+        if rec.recognize(star_pts).shape_type != ShapeType.NONE:
+            false_positives += 1
+
+        # Letter D (semicircle + vertical stem)
+        th_d = np.linspace(-0.5 * math.pi, 0.5 * math.pi, 45)
+        d_pts = np.vstack((
+            np.column_stack((320.0 + s * np.cos(th_d), 240.0 + s * np.sin(th_d))),
+            np.column_stack((np.full(30, 320.0), np.linspace(240.0 + s, 240.0 - s, 30))),
+        ))
+        d_pts = _rotate_points(d_pts, float(rng.uniform(0, 360))) + rng.normal(0.0, 1.2, size=d_pts.shape)
+        total += 1
+        if rec.recognize(d_pts).shape_type != ShapeType.NONE:
+            false_positives += 1
+
+        # Concave kidney bean
+        th_k = np.linspace(0.0, 2.0 * math.pi, 90)
+        r_k = s * (1.0 + 0.30 * np.cos(2.0 * th_k) + 0.22 * np.sin(3.0 * th_k))
+        k_pts = np.column_stack((320.0 + r_k * np.cos(th_k), 240.0 + r_k * np.sin(th_k)))
+        k_pts = _rotate_points(k_pts, float(rng.uniform(0, 360))) + rng.normal(0.0, 1.2, size=k_pts.shape)
+        total += 1
+        if rec.recognize(k_pts).shape_type != ShapeType.NONE:
+            false_positives += 1
+
+        # Skewed 45/135 parallelogram
+        skew_verts = [
+            (320.0 - 1.3 * s, 240.0 - 0.5 * s),
+            (320.0 + 0.4 * s, 240.0 - 0.5 * s),
+            (320.0 + 1.3 * s, 240.0 + 0.5 * s),
+            (320.0 - 0.4 * s, 240.0 + 0.5 * s),
+        ]
+        sk_pts = _rotate_points(_make_polygon(skew_verts, points_per_edge=16), float(rng.uniform(0, 360)))
+        sk_pts = sk_pts + rng.normal(0.0, 1.2, size=sk_pts.shape)
+        total += 1
+        if rec.recognize(sk_pts).shape_type != ShapeType.NONE:
+            false_positives += 1
+
+    fpr = false_positives / float(total)
+    assert fpr <= 0.05, f"Hard closed-scribble FPR too high: {false_positives}/{total} ({100.0 * fpr:.1f}%)"
+
+
+def test_ml_classifier_inference_latency_budget():
+    """Standalone ShapeMLClassifier inference executes in < 0.5 ms/stroke."""
+    pre = StrokePreprocessor(num_points=64)
+    clf = ShapeMLClassifier()
+    pts = pre.preprocess(_make_superellipse((320.0, 240.0), 110.0, 95.0, p=4.0)).points
+
+    # Warm-up
+    for _ in range(10):
+        clf.predict_proba(pts)
+
+    iters = 300
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        probs = clf.predict_proba(pts)
+        assert probs.best_class == "RECTANGLE"
+    ms_per_stroke = (time.perf_counter() - t0) * 1000.0 / float(iters)
+    assert ms_per_stroke < 0.5, f"ShapeMLClassifier too slow: {ms_per_stroke:.4f} ms/stroke"
+
+
+def test_shape_debug_mode_parity_reasons_card_and_snap_integration():
+    """Verify recognize_with_debug parity, clear reject reasons, visual card rendering, and SnapController hook."""
+    # 1. Zero-cv2 import check for debug_view symbols
+    code = (
+        "import sys; "
+        "from src.shapes import CandidateDebug, ShapeDebugInfo, draw_shape_debug_card, format_shape_debug_line; "
+        "assert 'cv2' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    rec = ShapeRecognizer()
+    samples = [
+        _make_line((100.0, 200.0), (420.0, 205.0), n=50),
+        _make_circle(center=(320.0, 240.0), radius=100.0, n=80),
+        _make_superellipse((320.0, 240.0), 110.0, 110.0, p=4.0),
+        _make_polygon([(200.0, 320.0), (440.0, 320.0), (320.0, 130.0)], points_per_edge=22),
+        # Open arc (gap > 20%) -> OPEN reject
+        _make_circle(center=(320.0, 240.0), radius=100.0, n=70, sweep_deg=210.0),
+        # Asymmetric crossed loop (closed positive net area, interior self-intersection!)
+        np.vstack((
+            _make_circle(center=(320.0, 240.0), radius=100.0, n=70, sweep_deg=310.0),
+            np.linspace([384.0, 163.0], [180.0, 320.0], 20),
+            np.linspace([180.0, 320.0], [420.0, 240.0], 20),
+        )),
+        # Pentagon -> ML scribble reject
+        _make_polygon(
+            [(320.0 + 110.0 * math.cos(a), 240.0 + 110.0 * math.sin(a)) for a in np.linspace(0.0, 2.0 * math.pi, 5, endpoint=False)],
+            points_per_edge=16,
+        ),
+    ]
+
+    canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Standby card (info=None)
+    rect_idle = draw_shape_debug_card(canvas, None)
+    assert rect_idle[2] > rect_idle[0] and rect_idle[3] > rect_idle[1]
+    assert int(canvas[rect_idle[1]:rect_idle[3], rect_idle[0]:rect_idle[2]].sum()) > 0
+
+    for pts in samples:
+        fit_std = rec.recognize(pts)
+        fit_dbg, info = rec.recognize_with_debug(pts)
+        assert fit_dbg == fit_std
+        assert isinstance(info, ShapeDebugInfo)
+        assert all(isinstance(c, CandidateDebug) for c in info.candidates)
+        assert info.reason != ""
+        line_str = format_shape_debug_line(info)
+        assert "[SHAPE DEBUG" in line_str
+
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rx1, ry1, rx2, ry2 = draw_shape_debug_card(frame, info, anchor="bottom_right")
+        assert 0 <= rx1 < rx2 <= 1280 and 0 <= ry1 < ry2 <= 720
+        assert int(frame[ry1:ry2, rx1:rx2].sum()) > 0
+        # Nothing drawn outside card ROI
+        mask = np.ones((720, 1280), dtype=bool)
+        mask[ry1:ry2, rx1:rx2] = False
+        assert int(frame[mask].sum()) == 0
+
+    # Specific human-readable reason checks
+    _, info_open = rec.recognize_with_debug(samples[4])
+    assert info_open.topology == "OPEN" and "OPEN" in info_open.reason
+    _, info_cross = rec.recognize_with_debug(samples[5])
+    assert info_cross.self_intersect is True and "Self-intersect" in info_cross.reason
+    _, info_pent = rec.recognize_with_debug(samples[6])
+    assert info_pent.ml_probs is not None and info_pent.ml_probs.none > 0.70
+
+    # Symmetric figure-8 (zero net signed area) reports crossed/flat area instead of misleading >20% gap
+    fig8 = np.column_stack((
+        320.0 + 90.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 90)),
+        240.0 + 110.0 * np.sin(np.linspace(0.0, 2.0 * math.pi, 90)) * np.cos(np.linspace(0.0, 2.0 * math.pi, 90)),
+    ))
+    _, info_fig8 = rec.recognize_with_debug(fig8)
+    assert info_fig8.topology == "OPEN" and "crossed/flat area" in info_fig8.reason
+
+    # 2. SnapController debug_enabled hook captures BOTH valid snaps and NONE rejections & persists across PINCH_STOP
+    ctrl = SnapController(hold_threshold_sec=0.55, debug_enabled=True)
+    assert ctrl.debug_enabled and ctrl.last_debug is None and ctrl.debug_sequence == 0
+    sq = _make_superellipse((320.0, 240.0), 100.0, 100.0, p=4.0, n=80)
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(sq[0, 0]), float(sq[0, 1]))))
+    for x, y in sq[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y)), dwell_duration_sec=0.05))
+    snapped = ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(sq[-1, 0]), float(sq[-1, 1])), dwell_duration_sec=0.60))
+    assert snapped is not None and snapped.shape_type == ShapeType.RECTANGLE
+    assert ctrl.last_debug is not None and ctrl.debug_sequence == 1
+    assert "SQUARE" in ctrl.last_debug.decision
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, (float(sq[-1, 0]), float(sq[-1, 1]))))
+    assert ctrl.last_debug is not None  # persists after release for easy reading!
+
+    # Rejected scribble still updates last_debug & debug_sequence
+    fig8 = samples[5]
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (float(fig8[0, 0]), float(fig8[0, 1]))))
+    for x, y in fig8[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(x), float(y)), dwell_duration_sec=0.05))
+    assert ctrl.update(_make_tracking_frame(PinchState.PINCHING, (float(fig8[-1, 0]), float(fig8[-1, 1])), dwell_duration_sec=0.60)) is None
+    assert ctrl.debug_sequence == 2 and ctrl.last_debug is not None
+    assert ctrl.last_debug.decision == "REJECTED: NONE"
+    ctrl.clear_debug()
+    assert ctrl.last_debug is None
+
+    # 3. ShapesDemoApp live ML toggle [M] and ml_weight [,/.] hotkeys
+    from src.shapes.demo import ShapesDemoApp
+
+    demo_app = ShapesDemoApp(width=1280, height=720)
+    demo_app.inject_synthetic_sample()
+    assert demo_app.records[-1].debug_info is not None
+    assert demo_app.recognizer.use_ml_classifier is True
+    demo_app.handle_key(ord("m"))
+    assert demo_app.recognizer.use_ml_classifier is False
+    assert demo_app.records[-1].debug_info is not None and demo_app.records[-1].debug_info.ml_enabled is False
+    demo_app.handle_key(ord("m"))
+    assert demo_app.recognizer.use_ml_classifier is True
+    w_before = demo_app.recognizer.ml_weight
+    demo_app.handle_key(ord("."))
+    assert demo_app.recognizer.ml_weight > w_before
+    demo_app.handle_key(ord(","))
+    assert math.isclose(demo_app.recognizer.ml_weight, w_before, abs_tol=1e-6)
+    rendered = demo_app.render_frame()
+    assert rendered.shape == (720, 1280, 3)
+
+
+def test_snap_controller_aim_pause_and_small_shapes_recognition():
+    """Aim-pause before drawing must never lock out Hold-to-Snap, and small 45-65px shapes snap cleanly."""
+    ctrl = SnapController(hold_threshold_sec=0.55, debug_enabled=True)
+
+    # 1. User raises finger (PINCH_START) and hesitates 0.70s while aiming (only 2 points, < 25 px).
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, (320.0, 240.0), dwell_duration_sec=0.0))
+    for k in range(1, 20):
+        res = ctrl.update(
+            _make_tracking_frame(
+                PinchState.PINCHING,
+                (320.0 + (k % 2) * 1.0, 240.0),
+                dwell_duration_sec=0.55 + 0.02 * k,
+            ),
+            raw_points=[(320.0, 240.0), (321.0, 240.0)],
+        )
+        assert res is None
+    # Must NOT have locked out the stroke during the aim pause!
+    assert ctrl.stroke_evaluated is False
+    assert ctrl.debug_sequence == 0
+
+    # Now user actually draws a small 52 px square (with 2 px SceneManager decimation) and holds 0.58s!
+    small_sq = _make_rounded_polygon(
+        [(320.0, 240.0), (372.0, 240.0), (372.0, 292.0), (320.0, 292.0)],
+        corner_blend_frac=0.16,
+        points_per_edge=12,
+    )
+    decimated = [small_sq[0]]
+    for pt in small_sq[1:]:
+        if (pt[0] - decimated[-1][0]) ** 2 + (pt[1] - decimated[-1][1]) ** 2 >= 4.0:
+            decimated.append(pt)
+    raw_small_sq = [(float(p[0]), float(p[1])) for p in decimated]
+
+    for p in raw_small_sq:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, p, dwell_duration_sec=0.02), raw_points=raw_small_sq)
+    snapped = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, raw_small_sq[-1], dwell_duration_sec=0.58),
+        raw_points=raw_small_sq,
+    )
+    assert snapped is not None and snapped.shape_type == ShapeType.RECTANGLE
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_STOP, raw_small_sq[-1]))
+
+    # 2. Mid-stroke pause -> returns NONE, then user resumes drawing >= 20 px -> re-arms and snaps!
+    full_circle = _make_circle(center=(400.0, 300.0), radius=32.0, n=64)  # small 64px diameter circle!
+    half_pts = [(float(x), float(y)) for x, y in full_circle[:24]]
+    ctrl.update(_make_tracking_frame(PinchState.PINCH_START, half_pts[0]))
+    for p in half_pts[1:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, p, dwell_duration_sec=0.05), raw_points=half_pts)
+    # Pause halfway -> open arc returns NONE
+    assert ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, half_pts[-1], dwell_duration_sec=0.60),
+        raw_points=half_pts,
+    ) is None
+    assert ctrl.stroke_evaluated is True
+
+    # Resume drawing the rest of the circle (dwell resets < 0.15s and moves >= 20 px)
+    all_pts = [(float(x), float(y)) for x, y in full_circle]
+    for p in all_pts[24:]:
+        ctrl.update(_make_tracking_frame(PinchState.PINCHING, p, dwell_duration_sec=0.02), raw_points=all_pts)
+    assert ctrl.stroke_evaluated is False  # re-armed automatically!
+    snapped_small_c = ctrl.update(
+        _make_tracking_frame(PinchState.PINCHING, all_pts[-1], dwell_duration_sec=0.60),
+        raw_points=all_pts,
+    )
+    assert snapped_small_c is not None and snapped_small_c.shape_type == ShapeType.CIRCLE
+
+    # 3. Direct small-shape recognition check across small 48-65px Circle, Square, Triangle, Line
+    rec = ShapeRecognizer()
+    assert rec.recognize(_make_circle(center=(300.0, 240.0), radius=26.0, n=55)).shape_type == ShapeType.CIRCLE
+    assert rec.recognize(raw_small_sq).shape_type == ShapeType.RECTANGLE
+    small_tri = _make_polygon([(280.0, 270.0), (336.0, 270.0), (308.0, 220.0)], points_per_edge=12)
+    assert rec.recognize(small_tri).shape_type == ShapeType.TRIANGLE
+    assert rec.recognize(_make_line((200.0, 200.0), (248.0, 202.0), n=20)).shape_type == ShapeType.LINE

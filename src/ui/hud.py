@@ -460,8 +460,9 @@ class HUDOverlay:
         meas, pred, corr = (s[1] for s in series)
         if meas is not None and pred is not None:
             length = math.hypot(meas[0] - pred[0], meas[1] - pred[1])
-            tip = min(0.35, 8.0 / length) if length > 1e-6 else 0.0
-            cv2.arrowedLine(frame, _pt(pred), _pt(meas), INNOVATION_COLOR, 1, AA, tipLength=tip)
+            if length > 1e-6:
+                tip = min(0.35, 8.0 / length)
+                cv2.arrowedLine(frame, _pt(pred), _pt(meas), INNOVATION_COLOR, 1, AA, tipLength=tip)
         if meas is not None and corr is not None:
             cv2.line(frame, _pt(corr), _pt(meas), MEASURED_COLOR, 1, AA)
 
