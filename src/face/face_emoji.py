@@ -4,7 +4,7 @@ face_emoji.py - [T21] Optional Expression Face Emoji plugin (Dev 4).
 `FaceEmojiEngine` implements `FaceEmojiProtocol` with MediaPipe `FaceLandmarker`
 (`RunningMode.VIDEO`, `output_face_blendshapes=True`, `num_faces=1`):
 
-* `process()` maps the face's blendshapes to one of six expressions with the
+* `process()` maps the face's blendshapes to one of seven expressions with the
   pure `map_blendshapes()` function and measures the face from its eye corners
   (`face_geometry()`).  Inference runs on every 2nd frame (`infer_every`) and
   the latest `FaceEmojiState` is reused in between, keeping hand tracking at
@@ -29,6 +29,7 @@ import numpy as np
 
 from src.contracts import FaceEmojiState
 from src.face.emoji_renderer import PillowEmojiRenderer
+from src.face.expression_classifier import FER_MODEL_PATH, ExpressionClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,8 @@ EXPRESSION_EMOJI: Dict[str, str] = {
     "smile": "\U0001F604",     # 😄
     "wink": "\U0001F609",      # 😉
     "angry": "\U0001F620",     # 😠
-    "pucker": "\U0001F617",    # 😗
+    "sad": "\U0001F622",       # 😢
+    "pucker": "\U0001F617",    # 😗ff
     "neutral": "\U0001F642",   # 🙂
 }
 
@@ -61,6 +63,13 @@ WINK_CLOSED_MIN = 0.55
 WINK_OPEN_MAX = 0.25
 BROW_DOWN_SUM_MIN = 0.85
 PUCKER_MIN = 0.55
+# sad score = mouthFrownLeft + mouthFrownRight + SAD_BROW_WEIGHT x browInnerUp.
+# Raised inner brows alone (max 0.5) never reach the threshold; they only help a frown.
+SAD_SCORE_MIN = 0.6
+SAD_BROW_WEIGHT = 0.5
+# Optional CNN (expression_classifier.py): smoothed P(sad) above this also means sad.
+SAD_PROB_MIN = 0.45
+SAD_PROB_SMOOTHING = 0.5  # EMA weight of the newest P(sad), damps single-frame flicker
 
 
 def _score(scores: Mapping[str, Any], name: str) -> float:
@@ -75,13 +84,16 @@ def _clamp01(value: float) -> float:
     return float(min(max(value, 0.0), 1.0))
 
 
-def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
+def map_blendshapes(scores: Mapping[str, Any], sad_prob: Optional[float] = None) -> Tuple[str, str, float]:
     """
     Pure blendshape -> (expression, emoji_char, confidence) mapper.
 
     Rules are checked in priority order; the first match wins:
     surprise (jawOpen) > smile > wink (asymmetric blink) > angry (brows down)
-    > pucker > neutral.
+    > sad (mouth frown, helped by raised inner brows) > pucker > neutral.
+
+    `sad_prob` is the optional CNN's P(sad); above `SAD_PROB_MIN` it also
+    triggers sad, since blendshapes barely move on a sad face.
     """
     jaw = _score(scores, "jawOpen")
     smile = _score(scores, "mouthSmileLeft") + _score(scores, "mouthSmileRight")
@@ -89,6 +101,9 @@ def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
     blink_r = _score(scores, "eyeBlinkRight")
     brow = _score(scores, "browDownLeft") + _score(scores, "browDownRight")
     pucker = _score(scores, "mouthPucker")
+    sad = (_score(scores, "mouthFrownLeft") + _score(scores, "mouthFrownRight")
+           + SAD_BROW_WEIGHT * _score(scores, "browInnerUp"))
+    cnn_sad = _score({"p": sad_prob}, "p") if sad_prob is not None else 0.0
 
     if jaw > JAW_OPEN_MIN:
         expr, conf = "surprise", jaw
@@ -100,11 +115,14 @@ def map_blendshapes(scores: Mapping[str, Any]) -> Tuple[str, str, float]:
         expr, conf = "wink", abs(blink_l - blink_r)
     elif brow > BROW_DOWN_SUM_MIN:
         expr, conf = "angry", brow / 2.0
+    elif sad > SAD_SCORE_MIN or cnn_sad > SAD_PROB_MIN:
+        expr, conf = "sad", max(sad / (2.0 + SAD_BROW_WEIGHT), cnn_sad)
     elif pucker > PUCKER_MIN:
         expr, conf = "pucker", pucker
     else:
         closeness = max(jaw / JAW_OPEN_MIN, smile / SMILE_SUM_MIN,
-                        brow / BROW_DOWN_SUM_MIN, pucker / PUCKER_MIN)
+                        brow / BROW_DOWN_SUM_MIN, sad / SAD_SCORE_MIN,
+                        cnn_sad / SAD_PROB_MIN, pucker / PUCKER_MIN)
         expr, conf = "neutral", 1.0 - closeness
     return expr, EXPRESSION_EMOJI[expr], _clamp01(conf)
 
@@ -170,8 +188,19 @@ class FaceEmojiEngine:
         min_detection_confidence: float = 0.5,
         min_presence_confidence: float = 0.5,
         min_tracking_confidence: float = 0.5,
+        expression_model_path: Optional[Union[str, Path]] = FER_MODEL_PATH,
+        classifier: Optional[ExpressionClassifier] = None,
     ) -> None:
+        """
+        `expression_model_path` (or an injected `classifier`) adds the optional
+        sad-face CNN; None or a missing file means blendshape rules only. An
+        injected `landmarker` skips the default CNN unless `classifier` is given.
+        """
         self.infer_every = max(int(infer_every), 1)
+        self._sad_prob: Optional[float] = None
+        self.classifier: Optional[ExpressionClassifier] = classifier
+        if classifier is None and landmarker is None and expression_model_path is not None:
+            self.classifier = ExpressionClassifier(expression_model_path)
         self.emoji_scale = float(emoji_scale)
         self._renderer = renderer
         self._landmarker: Optional[Any] = None
@@ -263,6 +292,7 @@ class FaceEmojiEngine:
         result = self._landmarker.detect_for_video(image, timestamp_ms)
         faces = getattr(result, "face_landmarks", None) or []
         if not faces:
+            self._sad_prob = None
             return _UNDETECTED
 
         h, w = frame_bgr.shape[:2]
@@ -271,7 +301,7 @@ class FaceEmojiEngine:
 
         shapes = getattr(result, "face_blendshapes", None) or []
         scores = {c.category_name: c.score for c in shapes[0]} if shapes else {}
-        expression, emoji, confidence = map_blendshapes(scores)
+        expression, emoji, confidence = map_blendshapes(scores, self._update_sad_prob(frame_bgr, pts))
         return FaceEmojiState(
             detected=True,
             bbox=bbox,
@@ -282,6 +312,18 @@ class FaceEmojiEngine:
             emoji_char=emoji,
             confidence=confidence,
         )
+
+    def _update_sad_prob(self, frame_bgr: np.ndarray, landmarks_px: np.ndarray) -> Optional[float]:
+        """Run the optional CNN and return its EMA-smoothed P(sad), or None."""
+        if self.classifier is None or not self.classifier.enabled:
+            return None
+        probs = self.classifier.predict(frame_bgr, landmarks_px)
+        if probs is None:
+            return self._sad_prob
+        p = probs.get("sad", 0.0)
+        prev = self._sad_prob
+        self._sad_prob = p if prev is None else SAD_PROB_SMOOTHING * p + (1 - SAD_PROB_SMOOTHING) * prev
+        return self._sad_prob
 
     # ----------------------------------------------------------------- render
     def render(self, frame_bgr: np.ndarray, state: FaceEmojiState) -> np.ndarray:
