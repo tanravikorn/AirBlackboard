@@ -18,9 +18,12 @@ Usage:
     python run.py --synthetic             # blank frames, no hand, no camera / model
     python run.py --demo --save-frames 10 # headless: write test_frame_XX.png and exit
 
-Keys: 1-7 colour, E eraser, L lasso, A auto-shape, F face emoji, B face backend, M tracker mode,
-D debug overlay, S save PNG, Z/Y undo/redo, +/- size, C clear, T canvas mode,
-K skeleton, H help, R reconnect camera, Q/Esc quit.
+Keys: 1-8 colour (8 = black), P pen, E eraser, L lasso, A auto-shape, F face emoji,
+M tracker mode, D debug overlay, S save PNG, Z/Y undo/redo, +/- size, C clear,
+T canvas mode, K skeleton, H help, R reconnect camera, Q/Esc quit.
+
+Hand gestures: open palm -> fist = photo (3 s timer); open hand (5 fingers)
+swipe left / right = undo / redo. Mouse: click toolbar buttons.
 """
 
 from __future__ import annotations
@@ -36,7 +39,15 @@ from typing import Callable, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from src.capture import CaptureController, alpha_over
+from src.capture import (
+    CaptureController,
+    HandShape,
+    PalmFistTrigger,
+    PalmSwipeDetector,
+    SwipeDirection,
+    TriggerState,
+    alpha_over,
+)
 from src.contracts import (
     COLOR_ORDER,
     PALETTE,
@@ -91,6 +102,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--min-cutoff", type=float, default=1.0, help="1-Euro min cutoff Hz (ONE_EURO mode)")
     parser.add_argument("--beta", type=float, default=0.015, help="1-Euro beta (ONE_EURO mode)")
     parser.add_argument("--face", action="store_true", help="Start with Face Emoji enabled")
+    parser.add_argument("--no-gesture-capture", action="store_true",
+                        help="Disable the open-palm -> fist photo gesture")
+    parser.add_argument("--no-swipe", action="store_true",
+                        help="Disable the open-hand swipe left/right -> undo/redo gesture")
     parser.add_argument("--debug", action="store_true", help="Start with Debug Overlay + Shape Debug Card enabled")
     parser.add_argument("--output-dir", type=str, default="captures", help="Clean Capture PNG folder")
     parser.add_argument("--synthetic", action="store_true", help="Blank frames, no hand (headless tests)")
@@ -237,6 +252,8 @@ class AirBlackboardApp:
         face_enabled: bool = False,
         face_backend: str = "hybrid",
         show_debug: bool = False,
+        gesture_capture: bool = True,
+        swipe_undo: bool = True,
         capture: Optional[CaptureController] = None,
     ) -> None:
         self.pipeline = pipeline
@@ -248,6 +265,12 @@ class AirBlackboardApp:
         self._face_factory = face_engine_factory
         self._face_engine = None
         self.face_state: FaceEmojiState = FaceEmojiState(detected=False)
+        # Open palm, then fist -> 3 s Clean Capture countdown (same as toolbar Save).
+        self.gesture_capture = bool(gesture_capture)
+        self.palm_fist = PalmFistTrigger()
+        # Open hand (5 fingers) swiped left / right -> Undo / Redo.
+        self.swipe_undo = bool(swipe_undo)
+        self.palm_swipe = PalmSwipeDetector()
 
         self.active_tool = ToolType.PEN
         self.color_name = COLOR_ORDER[0]
@@ -403,6 +426,7 @@ class AirBlackboardApp:
     # ----------------------------------------------------------- keyboard
     KEY_ACTIONS: Dict[int, UIAction] = {
         **{ord(str(i + 1)): UIAction(UIActionType.SET_COLOR, name) for i, name in enumerate(COLOR_ORDER)},
+        ord("p"): UIAction(UIActionType.SET_TOOL, ToolType.PEN),
         ord("l"): UIAction(UIActionType.SET_TOOL, ToolType.LASSO),
         ord("a"): UIAction(UIActionType.TOGGLE_AUTO_SHAPE),
         ord("f"): UIAction(UIActionType.TOGGLE_FACE_EMOJI),
@@ -443,6 +467,27 @@ class AirBlackboardApp:
         action = self.KEY_ACTIONS.get(lower)
         if action is None:
             return False
+        self.apply_action(action, now)
+        return True
+
+    # -------------------------------------------------------------- mouse
+    def handle_mouse(self, event: int, x: int, y: int, now: float) -> bool:
+        """
+        Desktop mouse input on the toolbar: hovering highlights a button and a left
+        click fires it immediately. Returns True if a click hit a button. Save is
+        instant on click (like the S key); the hand gesture keeps its 3 s countdown.
+        """
+        pt = (float(x), float(y))
+        if event == cv2.EVENT_MOUSEMOVE:
+            self.toolbar.mouse_move(pt)
+            return False
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return False
+        action = self.toolbar.click(pt)
+        if action is None:
+            return False
+        if action.action_type is UIActionType.CAPTURE_SAVE:
+            action = UIAction(UIActionType.CAPTURE_SAVE, "instant")
         self.apply_action(action, now)
         return True
 
@@ -512,6 +557,56 @@ class AirBlackboardApp:
         else:
             self.scene.erase_at(pt, self.eraser_size / 2.0)
 
+    # ------------------------------------------------- palm -> fist capture
+    def _update_capture_gesture(self, tracking: HandTrackingFrame, now: float) -> HandTrackingFrame:
+        """
+        Feed the palm -> fist trigger and start the capture countdown when it fires.
+
+        Returns the frame the tools should see: while the fist of the gesture is
+        held (after a palm, until the hand opens again) the pinch is neutralised to
+        HOVER so the gesture can never leave ink behind. (In 1F/2F a fist is already
+        HOVER; this is a safety net against tracking noise.)
+        """
+        if not self.gesture_capture:
+            return tracking
+        pose = tracking.pose
+        visible = pose is not None and tracking.tracking_status is not TrackingStatus.LOST
+        world = getattr(pose, "world_landmarks_3d", None) if visible else None
+        if self.palm_fist.update(world, now):
+            self._finish_gesture()
+            if self.capture.request(now):
+                self.capture.toast.show("Fist detected - photo in 3 s", now)
+                print("[CAPTURE] Palm -> fist gesture: countdown started")
+
+        trigger = self.palm_fist
+        blocked = trigger.state is TriggerState.LATCHED or (
+            trigger.armed and trigger.shape is HandShape.FIST
+        )
+        if not blocked:
+            return tracking
+        return replace(tracking, pinch_state=PinchState.HOVER, is_eraser_gesture=False)
+
+    # ------------------------------------------------ open-hand swipe undo
+    def _update_swipe(self, tracking: HandTrackingFrame, now: float) -> Optional[SwipeDirection]:
+        """Open hand swiped left -> Undo, right -> Redo (screen directions, mirrored feed)."""
+        if not self.swipe_undo:
+            return None
+        pose = tracking.pose
+        visible = pose is not None and tracking.tracking_status is not TrackingStatus.LOST
+        pixel = getattr(pose, "landmarks_pixel", None) if visible else None
+        world = getattr(pose, "world_landmarks_3d", None) if visible else None
+        direction = self.palm_swipe.update(pixel, world, now)
+        if direction is None:
+            return None
+        if direction is SwipeDirection.LEFT:
+            available, action, label, empty = self.scene.can_undo, UIActionType.UNDO, "<< Undo", "Nothing to undo"
+        else:
+            available, action, label, empty = self.scene.can_redo, UIActionType.REDO, "Redo >>", "Nothing to redo"
+        if available:
+            self.apply_action(UIAction(action), now)
+        self.capture.toast.show(label if available else empty, now, 1.2)
+        return direction
+
     # ------------------------------------------------------------- face
     def _update_face(self, frame_bgr: np.ndarray, now: float) -> None:
         if not self.face_enabled or self._face_engine is None:
@@ -536,10 +631,13 @@ class AirBlackboardApp:
         if (self.toolbar.width, self.toolbar.height) != (w, h):
             self.toolbar.resize(w, h)
 
-        action = self.toolbar.update(tracking.cursor_xy, tracking.pinch_state, now)
+        # The HUD still shows the real tracking; tools may get a neutralised copy.
+        tool_tracking = self._update_capture_gesture(tracking, now)
+        self._update_swipe(tracking, now)
+        action = self.toolbar.update(tool_tracking.cursor_xy, tool_tracking.pinch_state, now)
         if action is not None:
             self.apply_action(action, now)
-        self._dispatch_tools(tracking, self.toolbar.is_cursor_over_toolbar or action is not None)
+        self._dispatch_tools(tool_tracking, self.toolbar.is_cursor_over_toolbar or action is not None)
         self._update_face(frame_bgr, now)
 
         # Clean Capture before any HUD exists: camera + drawing (+ emoji) only.
@@ -644,9 +742,15 @@ def main(argv=None) -> int:
         face_enabled=args.face,
         face_backend=args.face_backend,
         show_debug=args.debug,
+        gesture_capture=not args.no_gesture_capture,
+        swipe_undo=not args.no_swipe,
     )
     if not headless:
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+        # Mouse clicks on the toolbar (callback runs inside cv2.waitKey, between frames).
+        cv2.setMouseCallback(
+            WINDOW_NAME, lambda event, x, y, flags, param: app.handle_mouse(event, x, y, time.monotonic())
+        )
         print(__doc__.split("Keys:")[1].strip() if "Keys:" in __doc__ else "")
 
     fps, last = 0.0, time.perf_counter()

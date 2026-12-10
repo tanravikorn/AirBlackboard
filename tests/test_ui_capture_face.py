@@ -41,6 +41,7 @@ from src.capture import (
 )
 from src.contracts import (
     COLOR_ORDER,
+    PALETTE,
     AppStateSnapshot,
     CanvasMode,
     CaptureExporterProtocol,
@@ -1934,3 +1935,472 @@ def test_sad_fallback_face_has_a_blue_tear() -> None:
     blue = (sad[..., 0] > 180) & (sad[..., 2] < 120) & (sad[..., 3] > 200)
     assert blue.sum() > 30
     assert not np.array_equal(sad, neutral)
+# ===========================================================================
+# Open palm -> fist capture gesture (src/capture/hand_gesture.py + run.py)
+# ===========================================================================
+
+from dataclasses import replace as _dc_replace
+
+from src.capture import HandShape, PalmFistTrigger, TriggerState, classify_hand_shape, finger_straightness
+
+_FINGER_MCPS_X = (-0.03, -0.01, 0.01, 0.03)
+_BONES_M = (0.040, 0.025, 0.020)
+
+
+def _hand_3d(curl_deg: float = 0.0, curl_ring_pinky_deg: float = None) -> np.ndarray:
+    """Synthetic 21x3 world hand: every finger joint bends by `curl_deg` toward the palm."""
+    pts = np.zeros((21, 3))
+    pts[1:5] = [(-0.04, -0.02, 0.0), (-0.055, -0.04, 0.0), (-0.065, -0.06, 0.0), (-0.07, -0.075, 0.0)]
+    for k, x in enumerate(_FINGER_MCPS_X):
+        deg = curl_deg if (curl_ring_pinky_deg is None or k < 2) else curl_ring_pinky_deg
+        base = 5 + 4 * k
+        p = np.array([x, -0.09, 0.0])
+        pts[base] = p
+        for j, length in enumerate(_BONES_M):
+            a = math.radians(deg * (j + 1))
+            p = p + length * np.array([0.0, -math.cos(a), math.sin(a)])
+            pts[base + j + 1] = p
+    return pts
+
+
+def _rotate(pts: np.ndarray, yaw: float, pitch: float, scale: float = 1.0) -> np.ndarray:
+    cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+    return (pts @ (ry @ rx).T) * scale + np.array([0.1, -0.2, 0.5])
+
+
+PALM, FIST, TWO_FINGER = _hand_3d(0.0), _hand_3d(75.0), _hand_3d(0.0, curl_ring_pinky_deg=80.0)
+
+
+def test_hand_shape_classification() -> None:
+    assert classify_hand_shape(PALM) is HandShape.OPEN_PALM
+    assert classify_hand_shape(FIST) is HandShape.FIST
+    assert classify_hand_shape(TWO_FINGER) is HandShape.OTHER      # 2-finger hover is not a palm
+    assert classify_hand_shape(_hand_3d(55.0)) is HandShape.OTHER  # half-closed: neither
+    assert classify_hand_shape(None) is HandShape.OTHER
+    assert classify_hand_shape(np.full((21, 3), np.nan)) is HandShape.OTHER
+    assert finger_straightness(np.zeros((5, 3))) is None
+
+
+def test_hand_shape_is_rotation_and_scale_invariant() -> None:
+    for yaw, pitch, scale in ((0.8, -0.5, 1.0), (-1.2, 0.9, 0.7), (2.5, 0.3, 1.3)):
+        assert classify_hand_shape(_rotate(PALM, yaw, pitch, scale)) is HandShape.OPEN_PALM
+        assert classify_hand_shape(_rotate(FIST, yaw, pitch, scale)) is HandShape.FIST
+
+
+def _feed(trigger: PalmFistTrigger, hand, t0: float, seconds: float, fps: float = 30.0):
+    """Feed `hand` for `seconds`; returns (fired_count, end_time)."""
+    fired, n = 0, int(round(seconds * fps))
+    for i in range(n):
+        fired += trigger.update(hand, t0 + i / fps)
+    return fired, t0 + n / fps
+
+
+def test_palm_then_fist_fires_exactly_once() -> None:
+    trig = PalmFistTrigger()
+    fired, t = _feed(trig, PALM, 0.0, 0.5)
+    assert fired == 0 and trig.state is TriggerState.ARMED
+    fired, t = _feed(trig, FIST, t, 1.0)          # holding the fist does not repeat
+    assert fired == 1 and trig.state is TriggerState.LATCHED
+    fired, t = _feed(trig, PALM, t, 0.5)
+    assert trig.state is TriggerState.ARMED       # re-opened and held: armed again
+    fired, _ = _feed(trig, FIST, t, 0.3)
+    assert fired == 1                             # ... and a second photo works
+
+
+def test_fist_alone_or_brief_palm_does_not_fire() -> None:
+    trig = PalmFistTrigger()
+    assert _feed(trig, FIST, 0.0, 1.0)[0] == 0
+    trig = PalmFistTrigger()
+    _, t = _feed(trig, PALM, 0.0, 0.15)           # shorter than palm_hold_sec
+    assert trig.state is TriggerState.IDLE
+    assert _feed(trig, FIST, t, 1.0)[0] == 0
+
+
+def test_fist_hold_rejects_single_noisy_frame() -> None:
+    trig = PalmFistTrigger()
+    _, t = _feed(trig, PALM, 0.0, 0.5)
+    assert not trig.update(FIST, t)               # one fist frame is not enough
+    assert not trig.update(PALM, t + 1 / 30)
+    assert trig.state is TriggerState.ARMED
+
+
+def test_arm_window_expires_and_lost_hand_resets() -> None:
+    trig = PalmFistTrigger(fist_window_sec=1.0)
+    _, t = _feed(trig, PALM, 0.0, 0.5)
+    _, t = _feed(trig, TWO_FINGER, t, 1.2)        # wandered off for longer than the window
+    assert trig.state is TriggerState.IDLE
+    assert _feed(trig, FIST, t, 0.5)[0] == 0
+
+    trig = PalmFistTrigger()
+    _, t = _feed(trig, PALM, 0.0, 0.5)
+    trig.update(None, t)                          # hand left the frame
+    assert trig.state is TriggerState.IDLE
+    assert _feed(trig, FIST, t, 0.5)[0] == 0
+
+
+def test_closing_motion_through_other_shapes_still_fires() -> None:
+    trig = PalmFistTrigger()
+    _, t = _feed(trig, PALM, 0.0, 0.5)
+    for deg in (20, 40, 55, 65):                  # natural closing passes through OTHER
+        trig.update(_hand_3d(deg), t)
+        t += 1 / 30
+    assert _feed(trig, FIST, t, 0.3)[0] == 1
+
+
+def test_trigger_rejects_bad_thresholds() -> None:
+    with pytest.raises(ValueError):
+        PalmFistTrigger(open_min=0.6, fist_max=0.7)
+
+
+class _PosePipeline(_ScriptedPipeline):
+    """Scripted pipeline whose frames carry a pose with chosen 3D world landmarks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.world = None
+
+    def process(self, frame_bgr, timestamp):
+        frame = super().process(frame_bgr, timestamp)
+        if self.world is None:
+            return frame
+        pose = _FakePose()
+        pose.world_landmarks_3d = np.asarray(self.world, dtype=np.float64)
+        return _dc_replace(frame, pose=pose)
+
+
+
+def _gesture_harness(tmp_path, **kwargs) -> _AppHarness:
+    h = _AppHarness(tmp_path, **kwargs)
+    h.pipe = _PosePipeline()
+    h.app.pipeline = h.pipe
+    return h
+
+
+def _hold(h: _AppHarness, world, seconds: float, pinch=HOVER, xy=(320.0, 300.0)) -> None:
+    h.pipe.world = world
+    for _ in range(int(round(seconds * 30))):
+        h.step(pinch, xy)
+
+
+def test_app_palm_then_fist_starts_countdown_and_saves(tmp_path) -> None:
+    h = _gesture_harness(tmp_path)
+    _hold(h, PALM, 0.5)
+    assert h.app.snapshot(h.t).countdown_remaining_sec is None
+    _hold(h, FIST, 0.3)
+    snap = h.app.snapshot(h.t)
+    assert snap.countdown_remaining_sec is not None
+    assert snap.toast_message.startswith("Fist detected")
+    _hold(h, None, 3.2)                           # hand leaves the shot, countdown runs out
+    assert h.app.last_capture_path and os.path.isfile(h.app.last_capture_path)
+
+
+def test_app_fist_gesture_never_draws_even_if_tracking_reports_draw(tmp_path) -> None:
+    h = _gesture_harness(tmp_path)
+    _hold(h, PALM, 0.5)
+    h.pipe.world = FIST                           # tracking noise: the fist frames claim "draw"
+    h.step(START, (320.0, 300.0))
+    for i in range(10):
+        h.step(PINCHING, (330.0 + 5 * i, 300.0))
+    h.step(STOP, (380.0, 300.0))
+    assert h.app.scene.elements == []
+    assert h.app.snapshot(h.t).countdown_remaining_sec is not None
+
+
+def test_app_palm_rest_does_not_block_one_finger_drawing(tmp_path) -> None:
+    h = _gesture_harness(tmp_path)
+    _hold(h, PALM, 0.5)                           # resting open palm arms the trigger ...
+    h.pipe.world = _hand_3d(0.0, curl_ring_pinky_deg=80.0)
+    h.stroke(_line(100, 300, 400, 300))           # ... but 1F drawing right after still works
+    assert len(h.app.scene.elements) == 1
+
+
+def test_app_gesture_capture_can_be_disabled(tmp_path) -> None:
+    h = _gesture_harness(tmp_path, gesture_capture=False)
+    _hold(h, PALM, 0.5)
+    _hold(h, FIST, 0.5)
+    assert h.app.snapshot(h.t).countdown_remaining_sec is None
+
+
+def test_no_gesture_capture_cli_flag() -> None:
+    assert run_module.parse_args([]).no_gesture_capture is False
+    assert run_module.parse_args(["--no-gesture-capture"]).no_gesture_capture is True
+
+
+# ===========================================================================
+# Mouse input on the toolbar + black ink
+# ===========================================================================
+
+def test_toolbar_mouse_click_fires_button_immediately() -> None:
+    tb = AirToolbar(1280, 720)
+    tb.draw(np.zeros((720, 1280, 3), np.uint8), AppStateSnapshot(can_undo=True))
+    assert tb.click(_center(tb, "tool_lasso")) == UIAction(UIActionType.SET_TOOL, ToolType.LASSO)
+    assert tb.click(_center(tb, "tool_lasso")) is not None    # no dwell latch / cooldown for clicks
+    assert tb.click(_center(tb, "undo")) == UIAction(UIActionType.UNDO)
+    assert tb.click((640.0, 400.0)) is None                     # canvas, not a button
+
+
+def test_toolbar_mouse_click_ignores_disabled_buttons() -> None:
+    tb = AirToolbar(1280, 720)
+    tb.draw(np.zeros((720, 1280, 3), np.uint8), AppStateSnapshot(can_undo=False, can_redo=False))
+    assert tb.click(_center(tb, "undo")) is None
+    assert tb.click(_center(tb, "redo")) is None
+
+
+def test_toolbar_mouse_hover_highlights_button() -> None:
+    tb = AirToolbar(1280, 720)
+    state = AppStateSnapshot()
+    idle = tb.draw(np.full((720, 1280, 3), 90, np.uint8), state)
+    tb.mouse_move(_center(tb, "clear"))
+    hover = tb.draw(np.full((720, 1280, 3), 90, np.uint8), state)
+    r = tb.button("clear").rect
+    assert not np.array_equal(_region(idle, r), _region(hover, r))
+    tb.mouse_move(None)
+    again = tb.draw(np.full((720, 1280, 3), 90, np.uint8), state)
+    assert np.array_equal(_region(idle, r), _region(again, r))
+
+
+def test_app_mouse_clicks_drive_toolbar(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.step()
+    tb = h.app.toolbar
+    assert h.app.handle_mouse(cv2.EVENT_LBUTTONDOWN, *map(int, _center(tb, "tool_eraser")), h.t)
+    assert h.app.active_tool is ToolType.ERASER
+    assert h.app.handle_mouse(cv2.EVENT_LBUTTONDOWN, *map(int, _center(tb, "color_black")), h.t)
+    assert h.app.color_name == "black" and h.app.active_tool is ToolType.PEN
+    assert not h.app.handle_mouse(cv2.EVENT_LBUTTONDOWN, 320, 300, h.t)      # canvas click: no-op
+    assert not h.app.handle_mouse(cv2.EVENT_MOUSEMOVE, *map(int, _center(tb, "save")), h.t)
+    assert not h.app.handle_mouse(cv2.EVENT_RBUTTONDOWN, *map(int, _center(tb, "clear")), h.t)
+
+
+def test_app_mouse_save_is_instant(tmp_path) -> None:
+    h = _AppHarness(tmp_path)
+    h.stroke(_line(100, 300, 500, 300))
+    assert h.app.handle_mouse(cv2.EVENT_LBUTTONDOWN, *map(int, _center(h.app.toolbar, "save")), h.t)
+    h.step()
+    assert h.app.last_capture_path and os.path.isfile(h.app.last_capture_path)
+
+
+def test_black_ink_in_palette_hotkey_and_capture(tmp_path) -> None:
+    assert "black" in COLOR_ORDER and PALETTE["black"] == (0, 0, 0)
+    assert COLOR_ORDER.index("black") == 7
+    h = _AppHarness(tmp_path)
+    assert h.key("8") and h.app.color_name == "black"
+    h.stroke(_line(100, 300, 500, 300))
+    assert h.app.scene.elements[0].color_bgr == (0, 0, 0)
+    h.key("s")
+    h.step()
+    saved = cv2.imread(h.app.last_capture_path)
+    assert tuple(saved[300, 300]) == (0, 0, 0)                 # black ink survives Clean Capture
+    assert not np.array_equal(saved[300, 300], h.camera[300, 300])
+
+
+def test_black_swatch_has_visible_outline_on_dark_dock() -> None:
+    tb = AirToolbar(1280, 720)
+    out = tb.draw(np.zeros((720, 1280, 3), np.uint8), AppStateSnapshot(active_color_name="cyan"))
+    x1, y1, x2, y2 = tb.button("color_black").rect
+    assert out[y1:y2, x1:x2].max() >= 120                      # light ring around the black disc
+
+
+# ===========================================================================
+# Keyboard shortcut hints on toolbar buttons
+# ===========================================================================
+
+EXPECTED_HINTS = {
+    **{f"color_{name}": str(i + 1) for i, name in enumerate(COLOR_ORDER)},
+    "tool_pen": "P", "tool_eraser": "E", "tool_lasso": "L",
+    "toggle_shape": "A", "toggle_emoji": "F",
+    "undo": "Z", "redo": "Y", "clear": "C", "save": "S", "mode": "T",
+}
+
+
+def test_toolbar_hints_match_hotkeys(tmp_path) -> None:
+    tb = AirToolbar(1280, 720)
+    assert {b.key: b.hint for b in tb.buttons if b.hint} == EXPECTED_HINTS
+    # Every hint is a real hotkey that does what the button does.
+    h = _AppHarness(tmp_path)
+    for key, hint in EXPECTED_HINTS.items():
+        action = h.app.KEY_ACTIONS.get(ord(hint.lower()))
+        if action is not None:
+            assert action.action_type is tb.button(key).action.action_type, key
+    assert h.key("e") and h.app.active_tool is ToolType.ERASER
+    assert h.key("p") and h.app.active_tool is ToolType.PEN
+    assert h.key("P") and h.app.active_tool is ToolType.PEN
+
+
+def test_toolbar_hints_are_drawn_inside_buttons() -> None:
+    tb = AirToolbar(1280, 720)
+    assert tb.show_hints
+    with_hints = tb.draw(np.full((720, 1280, 3), 90, np.uint8), AppStateSnapshot())
+    for b in tb.buttons:
+        b.hint = ""
+    without = tb.draw(np.full((720, 1280, 3), 90, np.uint8), AppStateSnapshot())
+    for key in ("tool_eraser", "tool_pen", "color_black", "save"):
+        r = tb.button(key).rect
+        assert not np.array_equal(_region(with_hints, r), _region(without, r)), key
+
+
+def test_toolbar_hints_hidden_when_buttons_too_small() -> None:
+    assert AirToolbar(960, 540).show_hints
+    small = AirToolbar(640, 360)
+    assert not small.show_hints
+    small.draw(np.zeros((360, 640, 3), np.uint8), AppStateSnapshot())  # still renders fine
+
+
+# ===========================================================================
+# Open-hand (5 finger) swipe left / right -> Undo / Redo
+# ===========================================================================
+
+from src.capture import PalmSwipeDetector, SwipeDirection, is_five_finger_palm, thumb_straightness
+
+
+def _thumb_tucked(pts: np.ndarray) -> np.ndarray:
+    """Copy of `pts` with the thumb folded across the palm (4 fingers open, thumb closed)."""
+    out = pts.copy()
+    out[2] = (-0.03, -0.035, 0.01)
+    out[3] = (-0.012, -0.05, 0.025)
+    out[4] = (-0.03, -0.04, 0.03)
+    return out
+
+
+def _screen(world: np.ndarray, cx: float, cy: float, px_per_m: float = 1200.0) -> np.ndarray:
+    """Project a synthetic world hand to screen px with its palm around (cx, cy)."""
+    return world[:, :2] * px_per_m + np.array([cx, cy + 0.06 * px_per_m])
+
+
+def _swipe(det: PalmSwipeDetector, t0: float, x0: float, x1: float, seconds: float, *, y0: float = 400.0,
+           y1: float = None, world=None, px_per_m: float = 1200.0, fps: float = 30.0, drop=()):
+    """Move a 5-finger palm from x0 to x1; returns (list of fired directions, end time)."""
+    world = PALM if world is None else world
+    y1 = y0 if y1 is None else y1
+    n = max(int(round(seconds * fps)), 1)
+    fired = []
+    for i in range(n + 1):
+        f = i / n
+        if i in drop:
+            d = det.update(None, None, t0 + i / fps)
+        else:
+            d = det.update(_screen(world, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, px_per_m), world, t0 + i / fps)
+        if d is not None:
+            fired.append(d)
+    return fired, t0 + (n + 1) / fps
+
+
+def test_five_finger_palm_requires_open_thumb() -> None:
+    assert is_five_finger_palm(PALM)
+    assert is_five_finger_palm(_rotate(PALM, 0.7, -0.4, 0.8))
+    assert thumb_straightness(_thumb_tucked(PALM)) < 0.7
+    assert not is_five_finger_palm(_thumb_tucked(PALM))
+    assert not is_five_finger_palm(FIST)
+    assert not is_five_finger_palm(TWO_FINGER)
+    assert not is_five_finger_palm(None)
+
+
+def test_swipe_left_and_right() -> None:
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 0.3)[0] == [SwipeDirection.LEFT]
+    assert _swipe(PalmSwipeDetector(), 0.0, 400, 800, 0.3)[0] == [SwipeDirection.RIGHT]
+
+
+def test_slow_drift_vertical_and_short_moves_do_not_fire() -> None:
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 2.0)[0] == []                    # slow drift
+    assert _swipe(PalmSwipeDetector(), 0.0, 600, 600, 0.3, y0=200, y1=600)[0] == []    # vertical
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 700, 0.3, y0=200, y1=500)[0] == []    # steep diagonal
+    assert _swipe(PalmSwipeDetector(), 0.0, 700, 600, 0.2)[0] == []                    # too short
+
+
+def test_swipe_needs_open_five_finger_hand() -> None:
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 0.3, world=_thumb_tucked(PALM))[0] == []
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 0.3, world=FIST)[0] == []
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 0.3, world=TWO_FINGER)[0] == []
+
+
+def test_return_motion_after_swipe_is_ignored() -> None:
+    det = PalmSwipeDetector()
+    fired, t = _swipe(det, 0.0, 900, 500, 0.3)
+    assert fired == [SwipeDirection.LEFT]
+    fired, t = _swipe(det, t, 500, 900, 0.3)          # bringing the hand back quickly
+    assert fired == []
+    fired, _ = _swipe(det, t + 1.0, 500, 900, 0.3)    # a deliberate redo later still works
+    assert fired == [SwipeDirection.RIGHT]
+
+
+def test_repeated_same_direction_swipes() -> None:
+    det = PalmSwipeDetector()
+    fired, t = _swipe(det, 0.0, 1000, 600, 0.3)
+    fired2, t = _swipe(det, t + 0.5, 1000, 600, 0.3)  # hand repositioned (not seen) then swiped again
+    assert fired + fired2 == [SwipeDirection.LEFT, SwipeDirection.LEFT]
+
+
+def test_swipe_tolerates_blurred_frames_and_far_hands() -> None:
+    assert _swipe(PalmSwipeDetector(), 0.0, 900, 500, 0.3, drop=(3, 4))[0] == [SwipeDirection.LEFT]
+    # Palm ~108 px at 1200 px/m (needs ~174 px); twice as far it is ~54 px (needs ~87 px):
+    # the same 150 px move is a swipe for the far hand only.
+    assert _swipe(PalmSwipeDetector(), 0.0, 700, 550, 0.3, px_per_m=600.0)[0] == [SwipeDirection.LEFT]
+    assert _swipe(PalmSwipeDetector(), 0.0, 700, 550, 0.3, px_per_m=1200.0)[0] == []
+
+
+def test_swipe_rejects_bad_config() -> None:
+    with pytest.raises(ValueError):
+        PalmSwipeDetector(min_dist_palms=0.0)
+
+
+class _SwipePipeline(_PosePipeline):
+    """Pose pipeline whose frames also carry chosen screen landmarks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pixel = None
+
+    def process(self, frame_bgr, timestamp):
+        frame = super().process(frame_bgr, timestamp)
+        if frame.pose is not None and self.pixel is not None:
+            frame.pose.landmarks_pixel = np.asarray(self.pixel, dtype=np.float64)
+        return frame
+
+
+def _app_swipe(h: _AppHarness, x0: float, x1: float, seconds: float = 0.3, world=None) -> None:
+    world = PALM if world is None else world
+    n = int(round(seconds * 30))
+    h.pipe.world = world
+    for i in range(n + 1):
+        h.pipe.pixel = _screen(world, x0 + (x1 - x0) * i / n, 360.0, 900.0)
+        h.step(HOVER, (300.0, 300.0))
+    h.pipe.world = h.pipe.pixel = None
+
+
+def _swipe_harness(tmp_path, **kwargs) -> _AppHarness:
+    h = _AppHarness(tmp_path, **kwargs)
+    h.pipe = _SwipePipeline()
+    h.app.pipeline = h.pipe
+    return h
+
+
+def test_app_swipe_left_undoes_and_right_redoes(tmp_path) -> None:
+    h = _swipe_harness(tmp_path)
+    for y in (200, 300, 400):
+        h.stroke(_line(100, y, 300, y))
+    assert len(h.app.scene.elements) == 3
+    _app_swipe(h, 500, 200)
+    assert len(h.app.scene.elements) == 2
+    assert h.app.snapshot(h.t).toast_message == "<< Undo"
+    for _ in range(30):
+        h.step()                                    # > reverse cooldown
+    _app_swipe(h, 200, 500)
+    assert len(h.app.scene.elements) == 3
+    assert h.app.snapshot(h.t).toast_message == "Redo >>"
+
+
+def test_app_swipe_with_nothing_to_undo_says_so(tmp_path) -> None:
+    h = _swipe_harness(tmp_path)
+    _app_swipe(h, 500, 200)
+    assert h.app.snapshot(h.t).toast_message == "Nothing to undo"
+
+
+def test_app_swipe_can_be_disabled(tmp_path) -> None:
+    h = _swipe_harness(tmp_path, swipe_undo=False)
+    h.stroke(_line(100, 300, 300, 300))
+    _app_swipe(h, 500, 200)
+    assert len(h.app.scene.elements) == 1
+    assert run_module.parse_args(["--no-swipe"]).no_swipe is True
+    assert run_module.parse_args([]).no_swipe is False

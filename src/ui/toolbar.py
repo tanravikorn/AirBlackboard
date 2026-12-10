@@ -78,17 +78,26 @@ _TINT_ALPHA = 0.26
 _DIVIDER = (78, 70, 66)
 _SWATCH_RING = (255, 255, 255)
 _SWATCH_EDGE = (60, 54, 50)
+_SWATCH_EDGE_LIGHT = (150, 144, 140)
+_HINT_TEXT = (170, 162, 156)          # shortcut hint under labels
+_HINT_TEXT_ON_ACCENT = (250, 218, 210)
+_HINT_SCALE = 0.8                     # hint font scale relative to the label
+_MIN_HINT_BTN_H = 34                  # px; below this buttons are too short for a hint line  # outline for dark inks (black) on the dark dock
 
 
 @dataclass
 class ToolbarButton:
-    """One toolbar button. `rect` is in pixels; `label` is empty for color swatches."""
+    """
+    One toolbar button. `rect` is in pixels; `label` is empty for color swatches.
+    `hint` is the keyboard shortcut shown small under the label / swatch.
+    """
 
     key: str
     label: str
     action: UIAction
     rect: Rect = (0, 0, 0, 0)
     swatch_bgr: Optional[Tuple[int, int, int]] = None
+    hint: str = ""
 
     def contains(self, pt: Tuple[float, float]) -> bool:
         x1, y1, x2, y2 = self.rect
@@ -99,28 +108,28 @@ def _build_groups() -> List[List[ToolbarButton]]:
     """Buttons in display order, split into visual groups."""
     colors = [
         ToolbarButton(f"color_{name}", "", UIAction(UIActionType.SET_COLOR, name),
-                      swatch_bgr=PALETTE[name])
-        for name in COLOR_ORDER
+                      swatch_bgr=PALETTE[name], hint=str(i + 1))
+        for i, name in enumerate(COLOR_ORDER)
     ]
     tools = [
-        ToolbarButton("tool_pen", "Pen", UIAction(UIActionType.SET_TOOL, ToolType.PEN)),
-        ToolbarButton("tool_eraser", "Eraser", UIAction(UIActionType.SET_TOOL, ToolType.ERASER)),
-        ToolbarButton("tool_lasso", "Lasso", UIAction(UIActionType.SET_TOOL, ToolType.LASSO)),
+        ToolbarButton("tool_pen", "Pen", UIAction(UIActionType.SET_TOOL, ToolType.PEN), hint="P"),
+        ToolbarButton("tool_eraser", "Eraser", UIAction(UIActionType.SET_TOOL, ToolType.ERASER), hint="E"),
+        ToolbarButton("tool_lasso", "Lasso", UIAction(UIActionType.SET_TOOL, ToolType.LASSO), hint="L"),
     ]
     size = [
         ToolbarButton("brush_dec", "-", UIAction(UIActionType.BRUSH_DEC)),
         ToolbarButton("brush_inc", "+", UIAction(UIActionType.BRUSH_INC)),
     ]
     toggles = [
-        ToolbarButton("toggle_shape", "Shape", UIAction(UIActionType.TOGGLE_AUTO_SHAPE)),
-        ToolbarButton("toggle_emoji", "Emoji", UIAction(UIActionType.TOGGLE_FACE_EMOJI)),
+        ToolbarButton("toggle_shape", "Shape", UIAction(UIActionType.TOGGLE_AUTO_SHAPE), hint="A"),
+        ToolbarButton("toggle_emoji", "Emoji", UIAction(UIActionType.TOGGLE_FACE_EMOJI), hint="F"),
     ]
     actions = [
-        ToolbarButton("undo", "Undo", UIAction(UIActionType.UNDO)),
-        ToolbarButton("redo", "Redo", UIAction(UIActionType.REDO)),
-        ToolbarButton("clear", "Clear", UIAction(UIActionType.CLEAR)),
-        ToolbarButton("save", "Save", UIAction(UIActionType.CAPTURE_SAVE)),
-        ToolbarButton("mode", "Mode", UIAction(UIActionType.TOGGLE_CANVAS_MODE)),
+        ToolbarButton("undo", "Undo", UIAction(UIActionType.UNDO), hint="Z"),
+        ToolbarButton("redo", "Redo", UIAction(UIActionType.REDO), hint="Y"),
+        ToolbarButton("clear", "Clear", UIAction(UIActionType.CLEAR), hint="C"),
+        ToolbarButton("save", "Save", UIAction(UIActionType.CAPTURE_SAVE), hint="S"),
+        ToolbarButton("mode", "Mode", UIAction(UIActionType.TOGGLE_CANVAS_MODE), hint="T"),
     ]
     return [colors, tools, size, toggles, actions]
 
@@ -141,7 +150,7 @@ class _Metrics:
         gap = max(3, round(fs * 10))
         return cls(
             font_scale=fs,
-            btn_h=round(fs * 80),
+            btn_h=round(fs * 92),  # tall enough for the label + shortcut hint line
             pad=max(5, round(fs * 18)),
             gap=gap,
             group_gap=gap * 3,
@@ -201,6 +210,7 @@ class AirToolbar:
         self.toolbar_rect: Rect = (0, 0, 0, 0)
 
         self._hover_key: Optional[str] = None
+        self._mouse_key: Optional[str] = None  # button under the mouse pointer (desktop input)
         self._hover_start = 0.0
         self._latched_key: Optional[str] = None
         self._cooldown_until = float("-inf")
@@ -338,6 +348,26 @@ class AirToolbar:
         self._cooldown_until = timestamp + self.cooldown_sec
         return replace(btn.action)
 
+    # ------------------------------------------------------------------
+    # Mouse (desktop input)
+    # ------------------------------------------------------------------
+
+    def mouse_move(self, pt: Optional[Tuple[float, float]]) -> None:
+        """Track the mouse pointer (px) for hover highlighting; None when it leaves the window."""
+        btn = self.hit_test(pt) if pt is not None else None
+        self._mouse_key = btn.key if btn is not None and btn.key not in self._disabled else None
+
+    def click(self, pt: Tuple[float, float]) -> Optional[UIAction]:
+        """
+        Mouse click at `pt` (px). Returns the button's `UIAction` immediately, or None
+        when nothing (or a disabled Undo/Redo) is under the pointer. Clicks are
+        deliberate, so the hand dwell/cooldown logic does not apply.
+        """
+        btn = self.hit_test(pt)
+        if btn is None or btn.key in self._disabled:
+            return None
+        return replace(btn.action)
+
     def _reset_hover(self) -> None:
         self._hover_key = None
         self._latched_key = None
@@ -374,7 +404,8 @@ class AirToolbar:
         pad = max(4, radius // 2)
         rows = self._row_extents()
         dock = (max(min(r[0] for r in rows) - pad, x1), max(min(r[1] for r in rows) - pad, y1),
-                min(max(r[2] for r in rows) + pad, x2), min(max(r[3] for r in rows) + pad, y2))
+                min(max(r[2] for r in rows) + pad, x2), min(max(r[3] for r in rows) + pad, y2 - 1))
+        # (bottom kept 1 px inside the band so the AA border never bleeds below it)
         _blend_rounded(frame_bgr, dock, radius + pad, _DOCK_BG, _DOCK_ALPHA)
         _rounded_rect(frame_bgr, (dock[0], dock[1], dock[2] - 1, dock[3] - 1), radius + pad, _DOCK_BORDER, 1)
 
@@ -423,17 +454,19 @@ class AirToolbar:
         x1, y1, x2, y2 = btn.rect
         radius = self._corner_radius()
         inner = (x1, y1, x2 - 1, y2 - 1)
-        hovered = btn.key == self._hover_key and btn.key not in self._disabled
+        hovered = btn.key in (self._hover_key, self._mouse_key) and btn.key not in self._disabled
 
         if btn.swatch_bgr is not None:
             self._draw_swatch(frame, btn, state, hovered)
             return
+        active = False
 
         text = _TEXT
         if btn.key in self._disabled:
             text = _TEXT_DISABLED
         elif self._is_active(btn, state):
             _rounded_rect(frame, inner, radius, _ACCENT, -1)
+            active = True
         elif (btn.key == "toggle_shape" and state.auto_shape_enabled) or (
             btn.key == "toggle_emoji" and state.face_emoji_enabled
         ):
@@ -450,23 +483,53 @@ class AirToolbar:
 
         (tw, th), _ = cv2.getTextSize(btn.label, FONT, self.font_scale, FONT_THICKNESS)
         tx = x1 + (x2 - x1 - tw) // 2
-        ty = y1 + (y2 - y1 + th) // 2
+        hint = btn.hint if self.show_hints else ""
+        if not hint:
+            ty = y1 + (y2 - y1 + th) // 2
+        else:
+            hs, hh, gap = self._hint_metrics()
+            ty = y1 + (y2 - y1 - (th + gap + hh)) // 2 + th  # label + hint centred as one block
+            hw = cv2.getTextSize(hint, FONT, hs, FONT_THICKNESS)[0][0]
+            if btn.key in self._disabled:
+                hint_color = _TEXT_DISABLED
+            else:
+                hint_color = _HINT_TEXT_ON_ACCENT if active else _HINT_TEXT
+            cv2.putText(frame, hint, (x1 + (x2 - x1 - hw) // 2, ty + gap + hh), FONT, hs, hint_color,
+                        FONT_THICKNESS, cv2.LINE_AA)
         cv2.putText(frame, btn.label, (tx, ty), FONT, self.font_scale, text,
                     FONT_THICKNESS, cv2.LINE_AA)
 
-    @staticmethod
-    def _draw_swatch(frame: np.ndarray, btn: ToolbarButton, state: AppStateSnapshot, hovered: bool) -> None:
+    @property
+    def show_hints(self) -> bool:
+        """Shortcut hints are drawn only when buttons are tall enough to fit them."""
+        return min(b.rect[3] - b.rect[1] for b in self.buttons) >= _MIN_HINT_BTN_H
+
+    def _hint_metrics(self) -> Tuple[float, int, int]:
+        """(font scale, text height px, gap px above the hint) for shortcut hints."""
+        hs = self.font_scale * _HINT_SCALE
+        hh = cv2.getTextSize("8", FONT, hs, FONT_THICKNESS)[0][1]
+        return hs, hh, max(4, int(round(self.font_scale * 12)))
+
+    def _draw_swatch(self, frame: np.ndarray, btn: ToolbarButton, state: AppStateSnapshot, hovered: bool) -> None:
         x1, y1, x2, y2 = btn.rect
-        c = ((x1 + x2 - 1) // 2, (y1 + y2 - 1) // 2)
-        half = min(x2 - x1, y2 - y1) // 2
-        r = max(int(half * 0.58), 4)
+        hint_space = 0
+        if btn.hint and self.show_hints:
+            hs, hh, gap = self._hint_metrics()
+            hint_space = hh + gap
+            hw = cv2.getTextSize(btn.hint, FONT, hs, FONT_THICKNESS)[0][0]
+            cv2.putText(frame, btn.hint, (x1 + (x2 - x1 - hw) // 2, y2 - 1 - max(2, gap // 2)), FONT, hs,
+                        _HINT_TEXT, FONT_THICKNESS, cv2.LINE_AA)
+        c = ((x1 + x2 - 1) // 2, (y1 + y2 - 1 - hint_space) // 2)
+        half = min(x2 - x1, y2 - y1 - hint_space) // 2
+        r = max(int(half * 0.62), 4)
         active = btn.action.value == state.active_color_name
         if active:
             cv2.circle(frame, c, min(r + 5, half - 1), _SWATCH_RING, 2, cv2.LINE_AA)
         elif hovered:
             cv2.circle(frame, c, min(r + 5, half - 1), _DIVIDER, 2, cv2.LINE_AA)
         cv2.circle(frame, c, r, btn.swatch_bgr, -1, cv2.LINE_AA)
-        cv2.circle(frame, c, r, _SWATCH_EDGE, 1, cv2.LINE_AA)
+        dark = sum(btn.swatch_bgr) < 150
+        cv2.circle(frame, c, r, _SWATCH_EDGE_LIGHT if dark else _SWATCH_EDGE, 1, cv2.LINE_AA)
 
     @staticmethod
     def _is_active(btn: ToolbarButton, state: AppStateSnapshot) -> bool:
