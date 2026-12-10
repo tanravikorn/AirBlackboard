@@ -60,22 +60,24 @@ _MIN_FONT_SCALE = 0.3
 _FONT_STEP = 0.02
 _MAX_BAND_FRACTION = 0.22  # toolbar may use at most this share of frame height
 
-# Palette (BGR)
-_BAND_BG = (22, 22, 26)
-_BAND_ALPHA = 0.6
-_BTN_BG = (48, 48, 56)
-_BTN_BORDER = (100, 100, 112)
-_BTN_TEXT = (230, 230, 230)
-_ACTIVE_BG = (78, 78, 90)
-_ACTIVE_BORDER = (0, 255, 255)
-_TOGGLE_ON_BG = (60, 140, 60)
-_TOGGLE_ON_TEXT = (255, 255, 255)
-_DISABLED_BG = (30, 30, 34)
-_DISABLED_TEXT = (85, 85, 90)
-_DISABLED_BORDER = (55, 55, 60)
-_CLEAR_BG = (52, 52, 120)
-_SAVE_BG = (40, 110, 150)
-_PROGRESS = (0, 255, 200)
+# Theme (BGR) - dark glass dock with a single indigo accent (kept in sync with hud.py).
+_ACCENT = (241, 102, 99)          # indigo-500
+_ACCENT_SOFT = (252, 180, 165)    # indigo-300, text on tinted chips
+_SUCCESS = (94, 197, 34)          # green-500
+_SUCCESS_SOFT = (172, 239, 134)   # green-300
+_DANGER_SOFT = (133, 113, 251)    # rose-400
+_DOCK_BG = (24, 19, 17)
+_DOCK_ALPHA = 0.78
+_DOCK_BORDER = (72, 64, 60)
+_SHADE_ALPHA = 0.38               # top-of-frame shade behind the dock
+_TEXT = (240, 238, 236)
+_TEXT_DISABLED = (100, 96, 94)
+_HOVER_FILL = (255, 255, 255)
+_HOVER_ALPHA = 0.10
+_TINT_ALPHA = 0.26
+_DIVIDER = (78, 70, 66)
+_SWATCH_RING = (255, 255, 255)
+_SWATCH_EDGE = (60, 54, 50)
 
 
 @dataclass
@@ -205,6 +207,7 @@ class AirToolbar:
         self._last_time = 0.0
         self._over_toolbar = False
         self._disabled: set = set()
+        self._shade: Optional[np.ndarray] = None  # cached top-shade weights per band height
 
         self.resize(width, height)
 
@@ -362,11 +365,20 @@ class AirToolbar:
             self._disabled.add("redo")
 
         x1, y1, x2, y2 = self.toolbar_rect
-        band = frame_bgr[y1:y2, x1:x2]
-        overlay = np.empty_like(band)
-        overlay[:] = _BAND_BG
-        cv2.addWeighted(overlay, _BAND_ALPHA, band, 1.0 - _BAND_ALPHA, 0.0, dst=band)
+        if y2 <= y1 or x2 <= x1:
+            return frame_bgr
+        self._draw_shade(frame_bgr[y1:y2, x1:x2])
 
+        # One floating glass dock around all buttons (spans both rows when wrapped).
+        radius = self._corner_radius()
+        pad = max(4, radius // 2)
+        rows = self._row_extents()
+        dock = (max(min(r[0] for r in rows) - pad, x1), max(min(r[1] for r in rows) - pad, y1),
+                min(max(r[2] for r in rows) + pad, x2), min(max(r[3] for r in rows) + pad, y2))
+        _blend_rounded(frame_bgr, dock, radius + pad, _DOCK_BG, _DOCK_ALPHA)
+        _rounded_rect(frame_bgr, (dock[0], dock[1], dock[2] - 1, dock[3] - 1), radius + pad, _DOCK_BORDER, 1)
+
+        self._draw_dividers(frame_bgr)
         progress = self.hover_progress
         for btn in self.buttons:
             self._draw_button(frame_bgr, btn, state)
@@ -374,40 +386,87 @@ class AirToolbar:
                 self._draw_progress(frame_bgr, btn.rect, progress)
         return frame_bgr
 
+    # --------------------------------------------------------- render helpers
+    def _corner_radius(self) -> int:
+        h = max(b.rect[3] - b.rect[1] for b in self.buttons)
+        return max(4, int(h * 0.28))
+
+    def _row_extents(self) -> List[Rect]:
+        rows: Dict[int, List[ToolbarButton]] = {}
+        for b in self.buttons:
+            rows.setdefault(b.rect[1], []).append(b)
+        return [
+            (min(b.rect[0] for b in bs), min(b.rect[1] for b in bs),
+             max(b.rect[2] for b in bs), max(b.rect[3] for b in bs))
+            for _, bs in sorted(rows.items())
+        ]
+
+    def _draw_shade(self, band: np.ndarray) -> None:
+        """Soft dark gradient (strong at the top edge) so the dock reads on any camera feed."""
+        if self._shade is None or self._shade.shape != band.shape:
+            ramp = np.linspace(1.0, 0.0, band.shape[0], dtype=np.float32) ** 1.6 * _SHADE_ALPHA
+            scale = np.round(255.0 * (1.0 - ramp)).astype(np.uint8)[:, None, None]
+            self._shade = np.ascontiguousarray(np.broadcast_to(scale, band.shape))
+        band[:] = cv2.multiply(band, self._shade, scale=1.0 / 255.0)
+
+    def _draw_dividers(self, frame: np.ndarray) -> None:
+        """Hairlines between button groups on the same row."""
+        for prev, nxt in zip(self._groups[:-1], self._groups[1:]):
+            a, b = prev[-1].rect, nxt[0].rect
+            if a[1] != b[1]:
+                continue  # groups wrapped onto different rows
+            x = (a[2] + b[0]) // 2
+            inset = (a[3] - a[1]) // 4
+            cv2.line(frame, (x, a[1] + inset), (x, a[3] - 1 - inset), _DIVIDER, 1, cv2.LINE_AA)
+
     def _draw_button(self, frame: np.ndarray, btn: ToolbarButton, state: AppStateSnapshot) -> None:
         x1, y1, x2, y2 = btn.rect
-        p1, p2 = (x1, y1), (x2 - 1, y2 - 1)
-        bg, border, text, thick = _BTN_BG, _BTN_BORDER, _BTN_TEXT, 1
-
-        if btn.key in self._disabled:
-            bg, border, text = _DISABLED_BG, _DISABLED_BORDER, _DISABLED_TEXT
-        elif self._is_active(btn, state):
-            bg, border, thick = _ACTIVE_BG, _ACTIVE_BORDER, 2
-        elif btn.key == "toggle_shape" and state.auto_shape_enabled:
-            bg, text = _TOGGLE_ON_BG, _TOGGLE_ON_TEXT
-        elif btn.key == "toggle_emoji" and state.face_emoji_enabled:
-            bg, text = _TOGGLE_ON_BG, _TOGGLE_ON_TEXT
-        elif btn.key == "clear":
-            bg = _CLEAR_BG
-        elif btn.key == "save":
-            bg = _SAVE_BG
-
-        cv2.rectangle(frame, p1, p2, bg, -1)
+        radius = self._corner_radius()
+        inner = (x1, y1, x2 - 1, y2 - 1)
+        hovered = btn.key == self._hover_key and btn.key not in self._disabled
 
         if btn.swatch_bgr is not None:
-            inset = max(3, (y2 - y1) // 6)
-            cv2.rectangle(frame, (x1 + inset, y1 + inset), (x2 - 1 - inset, y2 - 1 - inset),
-                          btn.swatch_bgr, -1)
-        else:
-            (tw, th), _ = cv2.getTextSize(btn.label, FONT, self.font_scale, FONT_THICKNESS)
-            tx = x1 + (x2 - x1 - tw) // 2
-            ty = y1 + (y2 - y1 + th) // 2
-            cv2.putText(frame, btn.label, (tx, ty), FONT, self.font_scale, text,
-                        FONT_THICKNESS, cv2.LINE_AA)
+            self._draw_swatch(frame, btn, state, hovered)
+            return
 
-        # Inset border so thick outlines never spill outside the button rect.
-        off = thick // 2
-        cv2.rectangle(frame, (x1 + off, y1 + off), (x2 - 1 - off, y2 - 1 - off), border, thick)
+        text = _TEXT
+        if btn.key in self._disabled:
+            text = _TEXT_DISABLED
+        elif self._is_active(btn, state):
+            _rounded_rect(frame, inner, radius, _ACCENT, -1)
+        elif (btn.key == "toggle_shape" and state.auto_shape_enabled) or (
+            btn.key == "toggle_emoji" and state.face_emoji_enabled
+        ):
+            _blend_rounded(frame, (x1, y1, x2, y2), radius, _ACCENT, _TINT_ALPHA + (0.1 if hovered else 0.0))
+            text = _ACCENT_SOFT
+        elif btn.key == "save":
+            _blend_rounded(frame, (x1, y1, x2, y2), radius, _SUCCESS, _TINT_ALPHA + (0.1 if hovered else 0.0))
+            text = _SUCCESS_SOFT
+        else:
+            if btn.key == "clear":
+                text = _DANGER_SOFT
+            if hovered:
+                _blend_rounded(frame, (x1, y1, x2, y2), radius, _HOVER_FILL, _HOVER_ALPHA)
+
+        (tw, th), _ = cv2.getTextSize(btn.label, FONT, self.font_scale, FONT_THICKNESS)
+        tx = x1 + (x2 - x1 - tw) // 2
+        ty = y1 + (y2 - y1 + th) // 2
+        cv2.putText(frame, btn.label, (tx, ty), FONT, self.font_scale, text,
+                    FONT_THICKNESS, cv2.LINE_AA)
+
+    @staticmethod
+    def _draw_swatch(frame: np.ndarray, btn: ToolbarButton, state: AppStateSnapshot, hovered: bool) -> None:
+        x1, y1, x2, y2 = btn.rect
+        c = ((x1 + x2 - 1) // 2, (y1 + y2 - 1) // 2)
+        half = min(x2 - x1, y2 - y1) // 2
+        r = max(int(half * 0.58), 4)
+        active = btn.action.value == state.active_color_name
+        if active:
+            cv2.circle(frame, c, min(r + 5, half - 1), _SWATCH_RING, 2, cv2.LINE_AA)
+        elif hovered:
+            cv2.circle(frame, c, min(r + 5, half - 1), _DIVIDER, 2, cv2.LINE_AA)
+        cv2.circle(frame, c, r, btn.swatch_bgr, -1, cv2.LINE_AA)
+        cv2.circle(frame, c, r, _SWATCH_EDGE, 1, cv2.LINE_AA)
 
     @staticmethod
     def _is_active(btn: ToolbarButton, state: AppStateSnapshot) -> bool:
@@ -420,8 +479,71 @@ class AirToolbar:
 
     @staticmethod
     def _draw_progress(frame: np.ndarray, rect: Rect, progress: float) -> None:
+        """Dwell progress: a rounded accent underline growing from the left."""
         x1, y1, x2, y2 = rect
-        bar_h = max(3, (y2 - y1) // 10)
-        fill_x = x1 + int(round((x2 - x1) * progress))
-        if fill_x > x1:
-            cv2.rectangle(frame, (x1, y2 - bar_h), (fill_x - 1, y2 - 1), _PROGRESS, -1)
+        inset = max(4, (x2 - x1) // 8)
+        bar_h = max(3, (y2 - y1) // 12)
+        bx1, bx2 = x1 + inset, x2 - 1 - inset
+        by = y2 - 1 - bar_h - max(1, (y2 - y1) // 20)
+        fill_x = bx1 + int(round((bx2 - bx1) * progress))
+        if fill_x > bx1:
+            _rounded_rect(frame, (bx1, by, max(fill_x, bx1 + bar_h), by + bar_h), bar_h // 2 + 1,
+                          _ACCENT_SOFT, -1)
+
+
+# ---------------------------------------------------------------------------
+# Drawing primitives (rounded shapes; AA edges)
+# ---------------------------------------------------------------------------
+
+def _rounded_rect(img: np.ndarray, rect: Rect, radius: int, color, thickness: int = -1) -> None:
+    """Rounded rectangle with inclusive corners `rect=(x1, y1, x2, y2)`; thickness -1 fills."""
+    x1, y1, x2, y2 = (int(v) for v in rect)
+    r = int(max(0, min(radius, (x2 - x1) // 2, (y2 - y1) // 2)))
+    if x2 <= x1 or y2 <= y1:
+        return
+    corners = ((x1 + r, y1 + r, 180.0), (x2 - r, y1 + r, 270.0), (x2 - r, y2 - r, 0.0), (x1 + r, y2 - r, 90.0))
+    if thickness < 0:
+        cv2.rectangle(img, (x1 + r, y1), (x2 - r, y2), color, -1)
+        cv2.rectangle(img, (x1, y1 + r), (x2, y2 - r), color, -1)
+        if r > 0:
+            for cx, cy, _ in corners:
+                cv2.circle(img, (cx, cy), r, color, -1, cv2.LINE_AA)
+        return
+    cv2.line(img, (x1 + r, y1), (x2 - r, y1), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x1 + r, y2), (x2 - r, y2), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x1, y1 + r), (x1, y2 - r), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x2, y1 + r), (x2, y2 - r), color, thickness, cv2.LINE_AA)
+    if r > 0:
+        for cx, cy, start in corners:
+            cv2.ellipse(img, (cx, cy), (r, r), start, 0.0, 90.0, color, thickness, cv2.LINE_AA)
+
+
+def _blend_rounded(frame: np.ndarray, rect: Rect, radius: int, color, alpha: float) -> None:
+    """Alpha-fill a rounded rect (x2/y2 exclusive), touching only its clipped ROI.
+
+    Weight maps and solid fills are cached per (size, clip, radius, alpha, color),
+    so the per-frame cost is a single `cv2.blendLinear` call on the ROI.
+    """
+    h, w = frame.shape[:2]
+    x1, y1 = max(int(rect[0]), 0), max(int(rect[1]), 0)
+    x2, y2 = min(int(rect[2]), w), min(int(rect[3]), h)
+    if x2 <= x1 or y2 <= y1 or alpha <= 0.0:
+        return
+    key = (int(rect[0]) - x1, int(rect[1]) - y1, int(rect[2]) - x1, int(rect[3]) - y1,
+           x2 - x1, y2 - y1, int(radius), round(float(alpha), 3), tuple(int(c) for c in color))
+    cached = _BLEND_CACHE.get(key)
+    if cached is None:
+        if len(_BLEND_CACHE) > 128:
+            _BLEND_CACHE.clear()
+        mask = np.zeros((y2 - y1, x2 - x1), np.uint8)
+        _rounded_rect(mask, (key[0], key[1], key[2] - 1, key[3] - 1), radius, 255, -1)
+        fg = mask.astype(np.float32) * (min(float(alpha), 1.0) / 255.0)
+        solid = np.empty((y2 - y1, x2 - x1, 3), np.uint8)
+        solid[:] = key[-1]
+        cached = _BLEND_CACHE[key] = (1.0 - fg, fg, solid)
+    w_bg, w_fg, solid = cached
+    roi = frame[y1:y2, x1:x2]
+    roi[:] = cv2.blendLinear(roi, solid, w_bg, w_fg)
+
+
+_BLEND_CACHE: Dict[tuple, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
