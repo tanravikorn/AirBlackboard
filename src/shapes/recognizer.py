@@ -1,5 +1,5 @@
 """
-recognizer.py - Fast Pure-Geometry Auto-Shape Classifier for AirBlackboard v2.
+recognizer.py - Fast Hybrid Geometry + ML Auto-Shape Classifier for AirBlackboard v2.
 
 Classifies noisy freehand air-drawn strokes into crisp geometric primitives
 (`LINE`, `CIRCLE`, `ELLIPSE`, `TRIANGLE`, `RECTANGLE` / Square) conforming
@@ -7,14 +7,21 @@ strictly to `ShapeRecognizerProtocol` and `ShapeFitResult` in `src/contracts.py`
 while reliably rejecting handwriting, letters (`S`, `M`, `8`, etc.), spirals,
 folded hairpins, and random scribbles.
 
+Combines pure geometric primitive fitting (exact vertex/axis extraction, snapping,
+and error scoring) with the lightweight pre-trained `ShapeMLClassifier` (26-D
+affine-whitened spectral/support/curvature MLP) to disambiguate rounded-corner
+squares / superellipse squircles from wobbly circles/ellipses and to reject hard
+closed scribbles.
+
 Design Guarantees
 -----------------
 - Strictly stateless, thread-safe, and side-effect-free (never mutates caller inputs).
 - Invariant to drawing direction (CW/CCW), starting corner or mid-edge start,
   uniform scale, and arbitrary 0..360 deg rotation.
-- Executes well under the 2.0 ms/stroke budget (~0.4-0.8 ms end-to-end including
-  `StrokePreprocessor`) via closed-form 2x2 PCA, vectorized point-to-edge distance
-  broadcasting, precomputed non-adjacent segment pairs, and polygon deduplication.
+- Executes well under the 2.0 ms/stroke budget (~0.6-1.0 ms end-to-end including
+  `StrokePreprocessor` and `ShapeMLClassifier`) via closed-form 2x2 PCA, vectorized
+  point-to-edge distance broadcasting, precomputed non-adjacent segment pairs,
+  and polygon deduplication.
 
 Units
 -----
@@ -27,6 +34,7 @@ Units
 from __future__ import annotations
 
 import math
+import time
 from typing import List, Optional, Tuple
 
 import cv2
@@ -34,6 +42,8 @@ import numpy as np
 
 from src.contracts import ShapeFitResult, ShapeType, clamp_unit
 
+from .debug_view import CandidateDebug, ShapeDebugInfo
+from .ml_classifier import ClosedShapeProbs, ShapeMLClassifier
 from .preprocessor import PointLike, PreprocessedStroke, StrokePreprocessor
 
 _EPS: float = 1e-9
@@ -339,6 +349,16 @@ class ShapeRecognizer:
     square_aspect_threshold : float, default=0.88
         Minimum `min(width, height) / max(width, height)` ratio in `(0.0, 1.0]` to snap a
         `ShapeType.RECTANGLE` to equal side lengths (Square).
+    use_ml_classifier : bool, default=True
+        Enable hybrid confidence fusion with `ShapeMLClassifier` on closed strokes to
+        disambiguate rounded-corner squares / squircles from circles/ellipses and reject
+        hard closed scribbles. Set `False` for pure-geometry classification.
+    ml_weight : float, default=0.28
+        Weight in `[0.0, 1.0]` assigned to `ShapeMLClassifier` probability in the fused
+        closed-shape confidence `(1 - ml_weight) * geom_conf + ml_weight * ml_prob`.
+    ml_classifier : Optional[ShapeMLClassifier], default=None
+        Optional custom `ShapeMLClassifier` instance (e.g., loaded from a custom `.npz`
+        or `.onnx` model). Defaults to the built-in pre-trained `ShapeMLClassifier()`.
     """
 
     def __init__(
@@ -351,6 +371,9 @@ class ShapeRecognizer:
         rect_angle_tol_deg: float = 22.0,
         rect_axis_snap_deg: float = 10.0,
         square_aspect_threshold: float = 0.88,
+        use_ml_classifier: bool = True,
+        ml_weight: float = 0.28,
+        ml_classifier: Optional[ShapeMLClassifier] = None,
     ) -> None:
         if not (0.0 < min_confidence <= 1.0):
             raise ValueError(f"min_confidence must be in (0, 1], got {min_confidence}.")
@@ -372,6 +395,8 @@ class ShapeRecognizer:
             raise ValueError(
                 f"square_aspect_threshold must be in (0, 1], got {square_aspect_threshold}."
             )
+        if not (0.0 <= ml_weight <= 1.0):
+            raise ValueError(f"ml_weight must be in [0, 1], got {ml_weight}.")
 
         self.preprocessor: StrokePreprocessor = (
             StrokePreprocessor(num_points=64) if preprocessor is None else preprocessor
@@ -382,6 +407,13 @@ class ShapeRecognizer:
         self.rect_angle_tol_deg: float = float(rect_angle_tol_deg)
         self.rect_axis_snap_deg: float = float(rect_axis_snap_deg)
         self.square_aspect_threshold: float = float(square_aspect_threshold)
+        self.use_ml_classifier: bool = bool(use_ml_classifier)
+        self.ml_weight: float = float(ml_weight)
+        self.ml_classifier: Optional[ShapeMLClassifier] = (
+            None
+            if not self.use_ml_classifier
+            else (ShapeMLClassifier() if ml_classifier is None else ml_classifier)
+        )
 
     def __call__(self, points: PointLike | PreprocessedStroke) -> ShapeFitResult:
         """Alias for :meth:`recognize`."""
@@ -463,26 +495,517 @@ class ShapeRecognizer:
                 return line_fit
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
 
-        # Stage 2: Evaluate closed geometric candidates.
+        # Stage 2: Optional lightweight ML closed-shape prior (~0.18 ms pure NumPy).
+        ml_probs: Optional[ClosedShapeProbs] = None
+        eval_circle = True
+        eval_tri = True
+        eval_rect = True
+        if self.ml_classifier is not None and self.ml_weight > 0.0:
+            ml_probs = self.ml_classifier.predict_proba(pts)
+            # Exact branch-and-bound pruning: since geometric confidence <= 1.0,
+            # fused_conf <= (1 - w) + w * ml_p. Skip any class whose upper bound
+            # cannot reach `min_confidence` (mathematically exact, zero accuracy loss).
+            w = self.ml_weight
+            inv_w = 1.0 - w
+            eval_circle = (inv_w + w * ml_probs.circle_ellipse) >= self.min_confidence
+            eval_tri = (inv_w + w * ml_probs.triangle) >= self.min_confidence
+            eval_rect = (inv_w + w * ml_probs.rectangle) >= self.min_confidence
+            if not (eval_circle or eval_tri or eval_rect):
+                return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+
+        # Stage 3: Evaluate only mathematically reachable closed geometric candidates.
         candidates: List[ShapeFitResult] = []
 
-        ellipse_fit = self._evaluate_circle_or_ellipse(stroke, pts_f32, hull_area)
-        if ellipse_fit.is_valid:
-            candidates.append(ellipse_fit)
+        if eval_circle:
+            ellipse_fit = self._evaluate_circle_or_ellipse(stroke, pts_f32, hull_area)
+            if ellipse_fit.is_valid:
+                candidates.append(ellipse_fit)
 
-        tri_fit, rect_fit = self._evaluate_polygons(stroke, pts_f32, hull, hull_area)
-        if tri_fit.is_valid:
-            candidates.append(tri_fit)
-        if rect_fit.is_valid:
-            candidates.append(rect_fit)
+        if eval_tri or eval_rect:
+            tri_fit, rect_fit = self._evaluate_polygons(
+                stroke,
+                pts_f32,
+                hull,
+                hull_area,
+                ml_probs=ml_probs,
+                eval_triangle=eval_tri,
+                eval_rectangle=eval_rect,
+            )
+            if tri_fit.is_valid:
+                candidates.append(tri_fit)
+            if rect_fit.is_valid:
+                candidates.append(rect_fit)
 
         if not candidates:
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+
+        if ml_probs is not None:
+            w = self.ml_weight
+            inv_w = 1.0 - w
+            fused: List[ShapeFitResult] = []
+            for cand in candidates:
+                ml_p = ml_probs.prob_for_shape(cand.shape_type)
+                fused_conf = clamp_unit(inv_w * cand.confidence + w * ml_p)
+                fused.append(
+                    ShapeFitResult(
+                        shape_type=cand.shape_type,
+                        confidence=fused_conf,
+                        vertices=cand.vertices,
+                        center=cand.center,
+                        axes=cand.axes,
+                        angle_deg=cand.angle_deg,
+                    )
+                )
+            candidates = fused
 
         best = max(candidates, key=lambda fit: fit.confidence)
         if best.confidence < self.min_confidence:
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
         return best
+
+    def recognize_with_debug(
+        self,
+        points: PointLike | PreprocessedStroke,
+    ) -> Tuple[ShapeFitResult, ShapeDebugInfo]:
+        """Classify a stroke and return both the exact `ShapeFitResult` and human-readable `ShapeDebugInfo`.
+
+        Strictly stateless and guaranteed to produce the identical `ShapeFitResult`
+        as :meth:`recognize` while explaining every gate, ML probability, and reject reason.
+        """
+        t0 = time.perf_counter_ns()
+        stroke = (
+            points
+            if isinstance(points, PreprocessedStroke)
+            else self.preprocessor.preprocess(points)
+        )
+        fit, info = self.recognize_preprocessed_with_debug(stroke, _start_ns=t0)
+        return fit, info
+
+    def recognize_preprocessed_with_debug(
+        self,
+        stroke: PreprocessedStroke,
+        *,
+        _start_ns: Optional[int] = None,
+    ) -> Tuple[ShapeFitResult, ShapeDebugInfo]:
+        """Classify a `PreprocessedStroke` and return `(ShapeFitResult, ShapeDebugInfo)`."""
+        t0 = time.perf_counter_ns() if _start_ns is None else _start_ns
+        ml_active = self.ml_classifier is not None and self.ml_weight > 0.0
+
+        def _finish(
+            fit_res: ShapeFitResult,
+            reason: str,
+            *,
+            closure_gap_pct: float = 0.0,
+            solidity: Optional[float] = None,
+            self_intersect: Optional[bool] = None,
+            turning_deg: Optional[float] = None,
+            ml_probs: Optional[ClosedShapeProbs] = None,
+            cands: Tuple[CandidateDebug, ...] = (),
+        ) -> Tuple[ShapeFitResult, ShapeDebugInfo]:
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+            if fit_res.is_valid:
+                label = fit_res.shape_type.value
+                if (
+                    fit_res.shape_type == ShapeType.RECTANGLE
+                    and fit_res.vertices
+                    and len(fit_res.vertices) == 4
+                ):
+                    v_arr = np.asarray(fit_res.vertices, dtype=np.float64)
+                    nxt_v = _cyclic_next(v_arr)
+                    sides = np.hypot(nxt_v[:, 0] - v_arr[:, 0], nxt_v[:, 1] - v_arr[:, 1])
+                    if float(sides.max()) > _EPS and (
+                        float(sides.max() - sides.min()) / float(sides.max()) <= 1e-3
+                    ):
+                        label = "SQUARE"
+                decision = f"SNAPPED: {label}"
+            else:
+                decision = "REJECTED: NONE"
+            topo = stroke.topology.value if stroke.is_valid else "INVALID"
+            return fit_res, ShapeDebugInfo(
+                fit=fit_res,
+                decision=decision,
+                reason=reason,
+                is_valid_stroke=stroke.is_valid,
+                topology=topo,
+                closure_gap_pct=closure_gap_pct,
+                trimmed_tail=stroke.trimmed_tail_count,
+                solidity=solidity,
+                self_intersect=self_intersect,
+                turning_deg=turning_deg,
+                ml_enabled=ml_active,
+                ml_weight=self.ml_weight,
+                ml_probs=ml_probs,
+                candidates=cands,
+                min_confidence=self.min_confidence,
+                latency_ms=elapsed_ms,
+            )
+
+        if not stroke.is_valid or stroke.bbox_diagonal <= _EPS:
+            why = stroke.rejection_reason or "invalid_stroke"
+            return _finish(
+                ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0),
+                f"Preprocess rejected ({why})",
+            )
+
+        pts = stroke.points
+        end_gap = math.hypot(
+            float(pts[0, 0] - pts[-1, 0]),
+            float(pts[0, 1] - pts[-1, 1]),
+        )
+        gap_pct = 100.0 * end_gap / max(stroke.bbox_diagonal, _EPS)
+
+        if not stroke.is_closed:
+            line_fit = self._evaluate_line(stroke)
+            if line_fit.is_valid and line_fit.confidence >= self.min_confidence:
+                return _finish(
+                    line_fit,
+                    "Matched open LINE",
+                    closure_gap_pct=gap_pct,
+                    cands=(CandidateDebug("LINE", line_fit.confidence, None, line_fit.confidence, "WIN"),),
+                )
+            line_why = (
+                f"conf {line_fit.confidence:.2f}<{self.min_confidence:.2f}"
+                if line_fit.is_valid
+                else self._diagnose_line_reject(stroke)
+            )
+            open_why = (
+                f"OPEN (gap {gap_pct:.0f}% > 20%) & not line"
+                if gap_pct > 20.0
+                else f"OPEN (crossed/flat area, gap {gap_pct:.0f}%)"
+            )
+            return _finish(
+                ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0),
+                open_why,
+                closure_gap_pct=gap_pct,
+                cands=(CandidateDebug("LINE", line_fit.confidence, None, line_fit.confidence, line_why),),
+            )
+
+        pts_f32 = pts.astype(np.float32).reshape(-1, 1, 2)
+        hull = cv2.convexHull(pts_f32)
+        hull_area = float(cv2.contourArea(hull))
+        if hull_area <= _EPS:
+            return _finish(
+                ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0),
+                "Degenerate zero-area loop",
+                closure_gap_pct=gap_pct,
+            )
+
+        signed_area2 = (
+            float(np.dot(pts[:-1, 0], pts[1:, 1]) - np.dot(pts[1:, 0], pts[:-1, 1]))
+            + float(pts[-1, 0] * pts[0, 1] - pts[0, 0] * pts[-1, 1])
+        )
+        solidity = (0.5 * abs(signed_area2)) / hull_area
+        turning_rad = _total_abs_turning_angle(pts, close_gap=False)
+        if turning_rad < 1.25 * math.pi and end_gap > max(2.0, 1.5 * stroke.mean_step):
+            turning_rad = _total_abs_turning_angle(pts, close_gap=True)
+        turning_deg = math.degrees(turning_rad)
+        self_x = _has_interior_self_intersection(pts, seam_margin=7)
+        turn_ok = 1.20 * math.pi <= turning_rad <= 2.75 * math.pi
+
+        if solidity < 0.76 or self_x or not turn_ok:
+            line_fit = self._evaluate_line(stroke)
+            if line_fit.is_valid and line_fit.confidence >= self.min_confidence:
+                return _finish(
+                    line_fit,
+                    "Fallback open LINE",
+                    closure_gap_pct=gap_pct,
+                    solidity=solidity,
+                    self_intersect=self_x,
+                    turning_deg=turning_deg,
+                    cands=(CandidateDebug("LINE", line_fit.confidence, None, line_fit.confidence, "WIN"),),
+                )
+            gate_reasons: List[str] = []
+            if self_x:
+                gate_reasons.append("Self-intersect / overshoot")
+            if solidity < 0.76:
+                gate_reasons.append(f"Low solidity ({solidity:.2f}<0.76)")
+            if not turn_ok:
+                gate_reasons.append(f"Turn {turning_deg:.0f}d out of [216..495]")
+            return _finish(
+                ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0),
+                "Gate: " + "; ".join(gate_reasons),
+                closure_gap_pct=gap_pct,
+                solidity=solidity,
+                self_intersect=self_x,
+                turning_deg=turning_deg,
+            )
+
+        ml_probs: Optional[ClosedShapeProbs] = None
+        eval_circle = True
+        eval_tri = True
+        eval_rect = True
+        w = self.ml_weight
+        inv_w = 1.0 - w
+        if ml_active and self.ml_classifier is not None:
+            ml_probs = self.ml_classifier.predict_proba(pts)
+            eval_circle = (inv_w + w * ml_probs.circle_ellipse) >= self.min_confidence
+            eval_tri = (inv_w + w * ml_probs.triangle) >= self.min_confidence
+            eval_rect = (inv_w + w * ml_probs.rectangle) >= self.min_confidence
+
+        ellipse_fit = (
+            self._evaluate_circle_or_ellipse(stroke, pts_f32, hull_area)
+            if eval_circle
+            else ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+        )
+        tri_fit = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+        rect_fit = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+        if eval_tri or eval_rect:
+            tri_fit, rect_fit = self._evaluate_polygons(
+                stroke,
+                pts_f32,
+                hull,
+                hull_area,
+                ml_probs=ml_probs,
+                eval_triangle=eval_tri,
+                eval_rectangle=eval_rect,
+            )
+
+        raw_fits: List[ShapeFitResult] = [
+            f for f in (ellipse_fit, tri_fit, rect_fit) if f.is_valid
+        ]
+        fused_map: dict[ShapeType, ShapeFitResult] = {}
+        for cand in raw_fits:
+            if ml_probs is not None:
+                ml_p = ml_probs.prob_for_shape(cand.shape_type)
+                f_conf = clamp_unit(inv_w * cand.confidence + w * ml_p)
+                fused_fit = ShapeFitResult(
+                    shape_type=cand.shape_type,
+                    confidence=f_conf,
+                    vertices=cand.vertices,
+                    center=cand.center,
+                    axes=cand.axes,
+                    angle_deg=cand.angle_deg,
+                )
+            else:
+                fused_fit = cand
+            fused_map[cand.shape_type] = fused_fit
+
+        best_cand = max(fused_map.values(), key=lambda f: f.confidence) if fused_map else None
+        winner: ShapeFitResult = (
+            best_cand
+            if (best_cand is not None and best_cand.confidence >= self.min_confidence)
+            else ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+        )
+
+        # Build concise per-class diagnostic table
+        cand_rows: List[CandidateDebug] = []
+        # 1) CIRCLE / ELLIPSE
+        ce_ml = ml_probs.circle_ellipse if ml_probs is not None else None
+        if not eval_circle:
+            cand_rows.append(CandidateDebug("CIRC/ELL", 0.0, ce_ml, 0.0, "pruned (low ML)"))
+        elif ellipse_fit.is_valid:
+            ef_fused = fused_map[ellipse_fit.shape_type]
+            st_lbl = "WIN" if (winner.is_valid and winner.shape_type == ellipse_fit.shape_type) else (
+                f"<{self.min_confidence:.2f}" if ef_fused.confidence < self.min_confidence else "lost"
+            )
+            ce_name = "CIRCLE" if ellipse_fit.shape_type == ShapeType.CIRCLE else "ELLIPSE"
+            cand_rows.append(CandidateDebug(ce_name, ellipse_fit.confidence, ce_ml, ef_fused.confidence, st_lbl))
+        else:
+            ce_why = self._diagnose_ellipse_reject(stroke, pts_f32, hull_area)
+            cand_rows.append(CandidateDebug("CIRC/ELL", 0.0, ce_ml, 0.0, ce_why))
+
+        # 2) RECTANGLE
+        rc_ml = ml_probs.rectangle if ml_probs is not None else None
+        if not eval_rect:
+            cand_rows.append(CandidateDebug("RECT", 0.0, rc_ml, 0.0, "pruned (low ML)"))
+        elif rect_fit.is_valid:
+            rf_fused = fused_map[ShapeType.RECTANGLE]
+            st_lbl = "WIN" if (winner.is_valid and winner.shape_type == ShapeType.RECTANGLE) else (
+                f"<{self.min_confidence:.2f}" if rf_fused.confidence < self.min_confidence else "lost"
+            )
+            cand_rows.append(CandidateDebug("RECT", rect_fit.confidence, rc_ml, rf_fused.confidence, st_lbl))
+        else:
+            rc_why = self._diagnose_rect_reject(stroke, pts_f32, hull, hull_area, ml_probs=ml_probs)
+            cand_rows.append(CandidateDebug("RECT", 0.0, rc_ml, 0.0, rc_why))
+
+        # 3) TRIANGLE
+        tr_ml = ml_probs.triangle if ml_probs is not None else None
+        if not eval_tri:
+            cand_rows.append(CandidateDebug("TRI", 0.0, tr_ml, 0.0, "pruned (low ML)"))
+        elif tri_fit.is_valid:
+            tf_fused = fused_map[ShapeType.TRIANGLE]
+            st_lbl = "WIN" if (winner.is_valid and winner.shape_type == ShapeType.TRIANGLE) else (
+                f"<{self.min_confidence:.2f}" if tf_fused.confidence < self.min_confidence else "lost"
+            )
+            cand_rows.append(CandidateDebug("TRI", tri_fit.confidence, tr_ml, tf_fused.confidence, st_lbl))
+        else:
+            cand_rows.append(CandidateDebug("TRI", 0.0, tr_ml, 0.0, "geom reject"))
+
+        if winner.is_valid:
+            reason = f"Passed ({winner.confidence:.2f} >= {self.min_confidence:.2f})"
+        elif not (eval_circle or eval_tri or eval_rect) and ml_probs is not None:
+            reason = f"ML rejected as SCRIBBLE ({ml_probs.none * 100.0:.0f}%)"
+        elif best_cand is not None:
+            reason = f"Best {best_cand.shape_type.value} {best_cand.confidence:.2f} < {self.min_confidence:.2f}"
+        else:
+            reason = "All geometric fits rejected"
+
+        return _finish(
+            winner,
+            reason,
+            closure_gap_pct=gap_pct,
+            solidity=solidity,
+            self_intersect=self_x,
+            turning_deg=turning_deg,
+            ml_probs=ml_probs,
+            cands=tuple(cand_rows),
+        )
+
+    def _diagnose_line_reject(self, stroke: PreprocessedStroke) -> str:
+        """Return a short human-readable reason why `_evaluate_line` rejected `stroke`."""
+        pts = stroke.points
+        if pts.shape[0] < 2:
+            return "too few pts"
+        cx = pts[:, 0] - float(pts[:, 0].mean())
+        cy = pts[:, 1] - float(pts[:, 1].mean())
+        inv_n = 1.0 / float(pts.shape[0])
+        sxx = float(np.dot(cx, cx)) * inv_n
+        syy = float(np.dot(cy, cy)) * inv_n
+        sxy = float(np.dot(cx, cy)) * inv_n
+        tr = sxx + syy
+        disc = math.sqrt(max(0.0, (sxx - syy) ** 2 + 4.0 * sxy * sxy))
+        lam1 = 0.5 * (tr + disc)
+        lam2 = max(0.0, 0.5 * (tr - disc))
+        if lam1 <= _EPS or (lam2 / lam1) > 0.020:
+            return f"curved (eig={lam2 / max(lam1, _EPS):.2f})"
+        chord = math.hypot(float(pts[-1, 0] - pts[0, 0]), float(pts[-1, 1] - pts[0, 1]))
+        straight = chord / max(stroke.resampled_arc_length, _EPS)
+        if chord < 25.0:
+            return f"short ({chord:.0f}px)"
+        if straight < 0.86:
+            return f"bent ({straight:.2f}<0.86)"
+        return "dev / backtrack"
+
+    def _diagnose_ellipse_reject(
+        self,
+        stroke: PreprocessedStroke,
+        pts_f32: np.ndarray,
+        hull_area: float,
+    ) -> str:
+        """Return a short human-readable reason why `_evaluate_circle_or_ellipse` returned NONE."""
+        pts = stroke.points
+        if pts.shape[0] < 6:
+            return "<6 pts"
+        try:
+            (cx, cy), (d1, d2), fang = cv2.fitEllipse(pts_f32)
+        except cv2.error:
+            return "fitEllipse fail"
+        if not (
+            math.isfinite(cx)
+            and math.isfinite(cy)
+            and math.isfinite(d1)
+            and math.isfinite(d2)
+            and math.isfinite(fang)
+        ):
+            return "non-finite fit"
+        if d1 <= d2:
+            rx, ry, ang = 0.5 * float(d2), 0.5 * float(d1), (float(fang) + 90.0) % 180.0
+        else:
+            rx, ry, ang = 0.5 * float(d1), 0.5 * float(d2), float(fang) % 180.0
+        aspect = ry / max(rx, _EPS)
+        if ry < 5.0 or rx > 1.5 * stroke.bbox_diagonal or aspect < 0.18:
+            return f"aspect={aspect:.2f}"
+        rad = math.radians(ang)
+        ca, sa = math.cos(rad), math.sin(rad)
+        dx, dy = pts[:, 0] - float(cx), pts[:, 1] - float(cy)
+        xp, yp = ca * dx + sa * dy, -sa * dx + ca * dy
+        qn = (xp / rx) ** 2 + (yp / ry) ** 2
+        grad = 2.0 * np.hypot(xp / (rx * rx), yp / (ry * ry))
+        sampson = np.abs(qn - 1.0) / np.maximum(grad, _EPS)
+        rg = math.sqrt(rx * ry)
+        rms_r = math.sqrt(float(np.mean(sampson * sampson))) / rg
+        p90_r = _fast_p90_1d(sampson) / rg
+        max_r = float(np.max(sampson)) / rg
+        area_err = abs(1.0 - hull_area / max(math.pi * rx * ry, _EPS))
+        if rms_r > 0.068:
+            return f"rms={rms_r:.3f}>.068"
+        if p90_r > 0.105:
+            return f"p90={p90_r:.3f}>.105"
+        if max_r > 0.175:
+            return f"max={max_r:.3f}>.175"
+        if area_err > 0.18:
+            return f"area={area_err:.2f}>.18"
+        return "arc gap >32%"
+
+    def _diagnose_rect_reject(
+        self,
+        stroke: PreprocessedStroke,
+        pts_f32: np.ndarray,
+        hull: np.ndarray,
+        hull_area: float,
+        *,
+        ml_probs: Optional[ClosedShapeProbs] = None,
+    ) -> str:
+        """Return a short human-readable reason why rectangle candidates were rejected."""
+        pts = stroke.points
+        diag = stroke.bbox_diagonal
+        contours = (
+            (hull, float(cv2.arcLength(hull, True))),
+            (pts_f32, float(cv2.arcLength(pts_f32, True))),
+        )
+        _, rect_cands = self._collect_polygon_candidates_pair(
+            contours,
+            diag,
+            collect_triangle=False,
+            collect_rectangle=True,
+        )
+        if ml_probs is not None and ml_probs.rectangle >= 0.55:
+            rect_cands.append(cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float64))
+        if not rect_cands:
+            return "no 4-gon"
+
+        relaxed = ml_probs is not None and ml_probs.rectangle >= 0.70
+        med_lim = 0.125 if relaxed else 0.11
+        mean_lim = 0.040 if relaxed else 0.032
+        p90_lim = 0.072 if relaxed else 0.055
+        last_why = "geom reject"
+        for v4 in rect_cands:
+            is_convex, angles_deg, edge_lens = self._polygon_angles_and_convexity(v4)
+            perim = float(np.sum(edge_lens))
+            if not is_convex or float(np.min(edge_lens)) < 0.08 * perim:
+                last_why = "concave/short"
+                continue
+            max_ang = float(np.max(np.abs(angles_deg - 90.0)))
+            if max_ang > self.rect_angle_tol_deg:
+                last_why = f"ang={max_ang:.0f}d>{self.rect_angle_tol_deg:.0f}d"
+                continue
+            c_dist = _corner_to_stroke_distances(v4, pts)
+            med_g = float(np.median(c_dist)) / diag
+            max_g = float(np.max(c_dist)) / diag
+            if med_g > med_lim or max_g > 0.22:
+                last_why = f"corner={med_g:.2f}"
+                continue
+            edges = _cyclic_next(v4) - v4
+            edge_angs = np.arctan2(edges[:, 1], edges[:, 0])
+            th = 0.25 * math.atan2(
+                float(np.sum(edge_lens * np.sin(4.0 * edge_angs))),
+                float(np.sum(edge_lens * np.cos(4.0 * edge_angs))),
+            )
+            e1 = np.array([math.cos(th), math.sin(th)], dtype=np.float64)
+            e2 = np.array([-math.sin(th), math.cos(th)], dtype=np.float64)
+            up, vp = v4 @ e1, v4 @ e2
+            w_r, h_r = float(up.max() - up.min()), float(vp.max() - vp.min())
+            if min(w_r, h_r) <= _EPS:
+                last_why = "zero-width"
+                continue
+            a_err = abs(1.0 - (w_r * h_r) / max(hull_area, _EPS))
+            if a_err > 0.18:
+                last_why = f"area={a_err:.2f}>.18"
+                continue
+            ortho = np.vstack((
+                float(up.min()) * e1 + float(vp.min()) * e2,
+                float(up.max()) * e1 + float(vp.min()) * e2,
+                float(up.max()) * e1 + float(vp.max()) * e2,
+                float(up.min()) * e1 + float(vp.max()) * e2,
+            ))
+            d = _point_to_segments_dist(pts, ortho, _cyclic_next(ortho))
+            m_err = float(np.mean(d)) / diag
+            p_err = _fast_p90_1d(d) / diag
+            if m_err > mean_lim:
+                last_why = f"err={m_err:.3f}>{mean_lim:.3f}"
+            elif p_err > p90_lim:
+                last_why = f"p90={p_err:.3f}>{p90_lim:.3f}"
+        return last_why
 
     def _evaluate_line(self, stroke: PreprocessedStroke) -> ShapeFitResult:
         """Evaluate `ShapeType.LINE` via closed-form 2x2 PCA, perp error, and monotonicity."""
@@ -665,10 +1188,15 @@ class ShapeRecognizer:
         self,
         contours: Tuple[Tuple[np.ndarray, float], ...],
         diag: float,
+        *,
+        collect_triangle: bool = True,
+        collect_rectangle: bool = True,
     ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-        """Single-pass adaptive `approxPolyDP` sweep collecting deduplicated 3- and 4-gons together."""
+        """Single-pass adaptive `approxPolyDP` sweep collecting deduplicated 3- and 4-gons."""
         tri_collected: List[np.ndarray] = []
         rect_collected: List[np.ndarray] = []
+        if not (collect_triangle or collect_rectangle):
+            return tri_collected, rect_collected
 
         for src_cnt, perim in contours:
             if perim <= _EPS:
@@ -685,38 +1213,42 @@ class ShapeRecognizer:
                     .astype(np.float64)
                 )
                 m = int(approx.shape[0])
-                if m == 3 and tri_direct is None:
-                    tri_direct = approx
+                if m == 3:
+                    if collect_triangle and tri_direct is None:
+                        tri_direct = approx
                 elif m == 4:
-                    if rect_direct is None:
+                    if collect_rectangle and rect_direct is None:
                         rect_direct = approx
-                    if tri_simp is None:
+                    if collect_triangle and tri_simp is None:
                         tri_simp = _simplify_cyclic_polygon(approx, 3, diag)
                 else:
-                    if tri_simp is None and 3 < m <= 6:
+                    if collect_triangle and tri_simp is None and 3 < m <= 6:
                         tri_simp = _simplify_cyclic_polygon(approx, 3, diag)
-                    if rect_simp is None and 4 < m <= 7:
+                    if collect_rectangle and rect_simp is None and 4 < m <= 7:
                         rect_simp = _simplify_cyclic_polygon(approx, 4, diag)
 
-                if (
-                    tri_direct is not None
-                    and tri_simp is not None
-                    and rect_direct is not None
-                    and rect_simp is not None
-                ):
+                tri_done = (not collect_triangle) or (
+                    tri_direct is not None and tri_simp is not None
+                )
+                rect_done = (not collect_rectangle) or (
+                    rect_direct is not None and rect_simp is not None
+                )
+                if tri_done and rect_done:
                     break
 
-            for cand in (tri_direct, tri_simp):
-                if cand is not None and not any(
-                    _are_polygons_close(cand, prev, tol_px=4.0) for prev in tri_collected
-                ):
-                    tri_collected.append(cand)
+            if collect_triangle:
+                for cand in (tri_direct, tri_simp):
+                    if cand is not None and not any(
+                        _are_polygons_close(cand, prev, tol_px=4.0) for prev in tri_collected
+                    ):
+                        tri_collected.append(cand)
 
-            for cand in (rect_direct, rect_simp):
-                if cand is not None and not any(
-                    _are_polygons_close(cand, prev, tol_px=4.0) for prev in rect_collected
-                ):
-                    rect_collected.append(cand)
+            if collect_rectangle:
+                for cand in (rect_direct, rect_simp):
+                    if cand is not None and not any(
+                        _are_polygons_close(cand, prev, tol_px=4.0) for prev in rect_collected
+                    ):
+                        rect_collected.append(cand)
 
         return tri_collected, rect_collected
 
@@ -726,39 +1258,96 @@ class ShapeRecognizer:
         pts_f32: np.ndarray,
         hull: np.ndarray,
         hull_area: float,
+        *,
+        ml_probs: Optional[ClosedShapeProbs] = None,
+        eval_triangle: bool = True,
+        eval_rectangle: bool = True,
     ) -> Tuple[ShapeFitResult, ShapeFitResult]:
         """Evaluate `ShapeType.TRIANGLE` and `ShapeType.RECTANGLE` candidates in one sweep."""
         pts = stroke.points
         diag = stroke.bbox_diagonal
+        best_tri = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+        best_rect = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
+
+        # Fast-path: when ML strongly confirms RECTANGLE (and triangle is pruned),
+        # evaluate `cv2.minAreaRect(hull)` + PCA edge refinement first; only sweep
+        # `approxPolyDP` if the fast-path confidence is below 0.86 (e.g., wide gap).
+        ml_rect_prior = ml_probs is not None and ml_probs.rectangle >= 0.55
+        relaxed_rounding = ml_probs is not None and ml_probs.rectangle >= 0.70
+        min_box: Optional[np.ndarray] = None
+        min_box_evaluated = False
+        if eval_rectangle and ml_rect_prior:
+            min_box = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float64)
+            if not eval_triangle and relaxed_rounding:
+                min_box_evaluated = True
+                refined_box = _refine_polygon_vertices(pts, min_box, diag)
+                for cand in (
+                    (refined_box,)
+                    if _are_polygons_close(refined_box, min_box, tol_px=1.5)
+                    else (refined_box, min_box)
+                ):
+                    fit = self._score_rectangle(
+                        pts,
+                        cand,
+                        diag,
+                        hull_area,
+                        relaxed_rounding=True,
+                    )
+                    if fit.confidence > best_rect.confidence:
+                        best_rect = fit
+                if best_rect.confidence >= 0.86:
+                    return best_tri, best_rect
+
         contours = (
             (hull, float(cv2.arcLength(hull, True))),
             (pts_f32, float(cv2.arcLength(pts_f32, True))),
         )
-        tri_cands, rect_cands = self._collect_polygon_candidates_pair(contours, diag)
+        tri_cands, rect_cands = self._collect_polygon_candidates_pair(
+            contours,
+            diag,
+            collect_triangle=eval_triangle,
+            collect_rectangle=eval_rectangle,
+        )
 
-        best_tri = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
-        for v3 in tri_cands:
-            refined_v3 = _refine_polygon_vertices(pts, v3, diag)
-            for cand in (
-                (refined_v3,)
-                if _are_polygons_close(refined_v3, v3, tol_px=1.5)
-                else (refined_v3, v3)
-            ):
-                fit = self._score_triangle(pts, cand, diag, hull_area)
-                if fit.confidence > best_tri.confidence:
-                    best_tri = fit
+        # When ML identifies a rounded-corner rectangle / squircle, include OpenCV's
+        # minimum-area bounding box so smoothly rounded corners never miss 4-gon extraction.
+        if (
+            eval_rectangle
+            and min_box is not None
+            and not min_box_evaluated
+            and not any(_are_polygons_close(min_box, prev, tol_px=4.0) for prev in rect_cands)
+        ):
+            rect_cands.append(min_box)
 
-        best_rect = ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
-        for v4 in rect_cands:
-            refined_v4 = _refine_polygon_vertices(pts, v4, diag)
-            for cand in (
-                (refined_v4,)
-                if _are_polygons_close(refined_v4, v4, tol_px=1.5)
-                else (refined_v4, v4)
-            ):
-                fit = self._score_rectangle(pts, cand, diag, hull_area)
-                if fit.confidence > best_rect.confidence:
-                    best_rect = fit
+        if eval_triangle:
+            for v3 in tri_cands:
+                refined_v3 = _refine_polygon_vertices(pts, v3, diag)
+                for cand in (
+                    (refined_v3,)
+                    if _are_polygons_close(refined_v3, v3, tol_px=1.5)
+                    else (refined_v3, v3)
+                ):
+                    fit = self._score_triangle(pts, cand, diag, hull_area)
+                    if fit.confidence > best_tri.confidence:
+                        best_tri = fit
+
+        if eval_rectangle:
+            for v4 in rect_cands:
+                refined_v4 = _refine_polygon_vertices(pts, v4, diag)
+                for cand in (
+                    (refined_v4,)
+                    if _are_polygons_close(refined_v4, v4, tol_px=1.5)
+                    else (refined_v4, v4)
+                ):
+                    fit = self._score_rectangle(
+                        pts,
+                        cand,
+                        diag,
+                        hull_area,
+                        relaxed_rounding=relaxed_rounding,
+                    )
+                    if fit.confidence > best_rect.confidence:
+                        best_rect = fit
 
         return best_tri, best_rect
 
@@ -851,6 +1440,8 @@ class ShapeRecognizer:
         verts: np.ndarray,
         diag: float,
         hull_area: float,
+        *,
+        relaxed_rounding: bool = False,
     ) -> ShapeFitResult:
         """Validate, score at true orientation, and orthogonalize/snap a `ShapeType.RECTANGLE`."""
         is_convex, angles_deg, edge_lens = self._polygon_angles_and_convexity(verts)
@@ -865,7 +1456,8 @@ class ShapeRecognizer:
         c_dist = _corner_to_stroke_distances(verts, pts)
         med_corner_gap = float(np.median(c_dist)) / diag
         max_corner_gap = float(np.max(c_dist)) / diag
-        if med_corner_gap > 0.11 or max_corner_gap > 0.22:
+        med_corner_limit = 0.125 if relaxed_rounding else 0.11
+        if med_corner_gap > med_corner_limit or max_corner_gap > 0.22:
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
 
         # Phase 1: Fit orthogonal rectangle at TRUE dominant edge orientation (modulo 90 deg).
@@ -904,7 +1496,9 @@ class ShapeRecognizer:
         mean_err = float(np.mean(d)) / diag
         rms_err = math.sqrt(float(np.mean(d * d))) / diag
         p90_err = _fast_p90_1d(d) / diag
-        if mean_err > 0.032 or p90_err > 0.055:
+        mean_limit = 0.040 if relaxed_rounding else 0.032
+        p90_limit = 0.072 if relaxed_rounding else 0.055
+        if mean_err > mean_limit or p90_err > p90_limit:
             return ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0)
 
         # Phase 2: Apply presentation snaps (<10 deg axis-align & >=0.88 equal-side Square).

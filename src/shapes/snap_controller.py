@@ -43,6 +43,8 @@ from src.contracts import (
     TrackingStatus,
 )
 
+from .debug_view import ShapeDebugInfo
+
 _EPS: float = 1e-9
 _MIN_CONIC_AXIS_PX: float = 4.0
 
@@ -114,6 +116,7 @@ class SnapController:
         max_scale: float = 8.0,
         min_line_length_px: float = 8.0,
         max_stroke_points: int = 4096,
+        debug_enabled: bool = False,
     ) -> None:
         if isinstance(hold_threshold_sec, bool) or not (
             math.isfinite(float(hold_threshold_sec)) and float(hold_threshold_sec) > 0.0
@@ -168,9 +171,13 @@ class SnapController:
         self.max_stroke_points: int = int(max_stroke_points)
 
         self._enabled: bool = bool(enabled)
+        self._debug_enabled: bool = bool(debug_enabled)
+        self._last_debug: Optional[ShapeDebugInfo] = None
+        self._debug_sequence: int = 0
         self._state: SnapState = SnapState.IDLE
         self._stroke_points: List[Tuple[float, float]] = []
         self._stroke_evaluated: bool = False
+        self._eval_cursor_xy: Optional[Tuple[float, float]] = None
         self._cancelled_until_release: bool = False
 
         self._base_fit: Optional[ShapeFitResult] = None
@@ -198,6 +205,33 @@ class SnapController:
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable Hold-to-Snap (`False` immediately aborts active tracking)."""
         self.enabled = enabled
+
+    @property
+    def debug_enabled(self) -> bool:
+        """Whether detailed `ShapeDebugInfo` diagnostics are captured on Hold-to-Snap."""
+        return self._debug_enabled
+
+    @debug_enabled.setter
+    def debug_enabled(self, value: bool) -> None:
+        self._debug_enabled = bool(value)
+
+    def set_debug_enabled(self, enabled: bool) -> None:
+        """Enable or disable `ShapeDebugInfo` diagnostic capture on recognition triggers."""
+        self._debug_enabled = bool(enabled)
+
+    @property
+    def last_debug(self) -> Optional[ShapeDebugInfo]:
+        """Most recent `ShapeDebugInfo` snapshot (persists across strokes for inspection)."""
+        return self._last_debug
+
+    @property
+    def debug_sequence(self) -> int:
+        """Monotonic counter incremented each time `last_debug` is updated."""
+        return self._debug_sequence
+
+    def clear_debug(self) -> None:
+        """Clear the stored `last_debug` diagnostic snapshot."""
+        self._last_debug = None
 
     @property
     def recognizer(self) -> ShapeRecognizerProtocol:
@@ -238,6 +272,7 @@ class SnapController:
         self._state = SnapState.IDLE
         self._stroke_points.clear()
         self._stroke_evaluated = False
+        self._eval_cursor_xy = None
         self._cancelled_until_release = cancel_until_release
         self._base_fit = None
         self._active_fit = None
@@ -326,6 +361,21 @@ class SnapController:
             if self._state == SnapState.TRACKING_STROKE:
                 if xy is not None and len(self._stroke_points) < self.max_stroke_points:
                     self._stroke_points.append(xy)
+                # If a prior mid-stroke pause returned NONE and the user genuinely moved
+                # away (>= 20 px) to continue drawing, re-arm Hold-to-Snap for the final pause.
+                if (
+                    self._stroke_evaluated
+                    and xy is not None
+                    and self._eval_cursor_xy is not None
+                    and float(frame.dwell_duration_sec) < 0.15
+                ):
+                    moved = math.hypot(
+                        xy[0] - self._eval_cursor_xy[0],
+                        xy[1] - self._eval_cursor_xy[1],
+                    )
+                    if moved >= 20.0:
+                        self._stroke_evaluated = False
+                        self._eval_cursor_xy = None
                 return self._check_hold_trigger(frame, xy, raw_points=raw_points, scene=scene)
 
             if self._state == SnapState.SNAPPED_ADJUSTING:
@@ -349,9 +399,6 @@ class SnapController:
         if not math.isfinite(dwell) or dwell < self.hold_threshold_sec:
             return None
 
-        # Mark evaluated BEFORE calling recognize so ShapeType.NONE is never re-checked.
-        self._stroke_evaluated = True
-
         if raw_points is not None:
             candidate_pts: List[Tuple[float, float]] = [
                 (float(p[0]), float(p[1])) for p in raw_points
@@ -359,7 +406,31 @@ class SnapController:
         else:
             candidate_pts = list(self._stroke_points)
 
-        fit = self._recognizer.recognize(candidate_pts)
+        # Do not burn the stroke's evaluation if the user paused while aiming
+        # before actually drawing (>= 5 samples and >= 25 px travel).
+        if len(candidate_pts) < 5:
+            return None
+        travel_px = 0.0
+        prev_x, prev_y = candidate_pts[0]
+        for cx, cy in candidate_pts[1:]:
+            travel_px += math.hypot(cx - prev_x, cy - prev_y)
+            prev_x, prev_y = cx, cy
+            if travel_px >= 25.0:
+                break
+        if travel_px < 25.0:
+            return None
+
+        # Mark evaluated BEFORE calling recognize so ShapeType.NONE is never re-checked
+        # across consecutive stationary frames of the same hold.
+        self._stroke_evaluated = True
+        self._eval_cursor_xy = xy
+
+        if self._debug_enabled and hasattr(self._recognizer, "recognize_with_debug"):
+            fit, dbg_info = getattr(self._recognizer, "recognize_with_debug")(candidate_pts)
+            self._last_debug = dbg_info
+            self._debug_sequence += 1
+        else:
+            fit = self._recognizer.recognize(candidate_pts)
         if not isinstance(fit, ShapeFitResult) or not fit.is_valid:
             return None
 
