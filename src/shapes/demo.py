@@ -37,7 +37,14 @@ import cv2
 import numpy as np
 
 from src.contracts import COLOR_ORDER, PALETTE, ShapeFitResult, ShapeType
-from src.shapes import PreprocessedStroke, ShapeRecognizer, StrokePreprocessor
+from src.shapes import (
+    PreprocessedStroke,
+    ShapeDebugInfo,
+    ShapeMLClassifier,
+    ShapeRecognizer,
+    StrokePreprocessor,
+    draw_shape_debug_card,
+)
 
 
 @dataclass
@@ -56,6 +63,7 @@ class SandboxStrokeRecord:
     fit: ShapeFitResult
     trigger_label: str
     latency_ms: float
+    debug_info: Optional[ShapeDebugInfo] = None
 
 
 def _is_equal_side_square(fit: ShapeFitResult, tol_ratio: float = 1e-3) -> bool:
@@ -246,9 +254,8 @@ class ShapesDemoApp:
         cv2.rectangle(bg, (0, 0), (self.width, 40), (16, 18, 23), -1)
         cv2.rectangle(bg, (0, self.height - 36), (self.width, self.height), (16, 18, 23), -1)
         footer = (
-            "[Drag] Draw + Hold 0.55s to Snap | [N] Sample Shape/Scribble | "
-            "[[/]] Confidence | [-/+] Circle Ratio | [V] View | [H] Hold Mode | "
-            "[D] Debug Pts | [Z] Undo | [C] Clear | [Q/Esc] Quit"
+            "[Drag] Draw + Hold 0.55s | [N] Sample | [[/]] Conf | [-/+] Circle | "
+            "[M] Hybrid/Geom | [,/.] ML Wt | [D] Debug Card | [V] View | [Z/C] Undo/Clr | [Q] Quit"
         )
         cv2.putText(
             bg,
@@ -367,18 +374,18 @@ class ShapesDemoApp:
     def _evaluate_points(
         self,
         raw_pts: Sequence[Tuple[float, float]],
-    ) -> Tuple[PreprocessedStroke, ShapeFitResult, float]:
-        """Run `StrokePreprocessor` + `ShapeRecognizer` and return `(preprocessed, fit, ms)`."""
+    ) -> Tuple[PreprocessedStroke, ShapeFitResult, float, ShapeDebugInfo]:
+        """Run `StrokePreprocessor` + `ShapeRecognizer` with debug telemetry."""
         t0 = time.perf_counter_ns()
         pre = self.preprocessor.preprocess(raw_pts)
-        fit = self.recognizer.recognize_preprocessed(pre)
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
-        return pre, fit, elapsed_ms
+        fit, dbg = self.recognizer.recognize_preprocessed_with_debug(pre, _start_ns=t0)
+        elapsed_ms = dbg.latency_ms
+        return pre, fit, elapsed_ms, dbg
 
     def _commit_active_stroke(self, trigger_label: str) -> None:
         """Evaluate `self.active_points` and append a `SandboxStrokeRecord`."""
         pts_copy = list(self.active_points)
-        pre, fit, elapsed_ms = self._evaluate_points(pts_copy)
+        pre, fit, elapsed_ms, dbg = self._evaluate_points(pts_copy)
         self.records.append(
             SandboxStrokeRecord(
                 raw_points=pts_copy,
@@ -388,6 +395,7 @@ class ShapesDemoApp:
                 fit=fit,
                 trigger_label=trigger_label,
                 latency_ms=elapsed_ms,
+                debug_info=dbg,
             )
         )
 
@@ -404,18 +412,20 @@ class ShapesDemoApp:
                 fit=ShapeFitResult(shape_type=ShapeType.NONE, confidence=0.0),
                 trigger_label="NO-HOLD (RAW)",
                 latency_ms=0.0,
+                debug_info=None,
             )
         )
 
     def reclassify_history(self) -> None:
-        """Re-evaluate all recorded strokes after threshold tuning (`[`/`]`, `-`/`+`)."""
+        """Re-evaluate all recorded strokes after threshold or ML tuning."""
         for rec in self.records:
             if rec.trigger_label == "NO-HOLD (RAW)":
                 continue
-            pre, fit, elapsed_ms = self._evaluate_points(rec.raw_points)
+            pre, fit, elapsed_ms, dbg = self._evaluate_points(rec.raw_points)
             rec.preprocessed = pre
             rec.fit = fit
             rec.latency_ms = elapsed_ms
+            rec.debug_info = dbg
 
     def inject_synthetic_sample(self) -> SandboxStrokeRecord:
         """Generate and classify a noisy synthetic shape or scribble for instant visual check."""
@@ -463,7 +473,7 @@ class ShapesDemoApp:
         noisy = pts + self._rng.normal(0.0, 2.2, size=pts.shape)
         tail = noisy[-1] + self._rng.normal(0.0, 1.8, size=(30, 2))
         full = [(float(px), float(py)) for px, py in np.vstack((noisy, tail))]
-        pre, fit, elapsed_ms = self._evaluate_points(full)
+        pre, fit, elapsed_ms, dbg = self._evaluate_points(full)
         record = SandboxStrokeRecord(
             raw_points=full,
             color_bgr=PALETTE[self.color_name],
@@ -472,6 +482,7 @@ class ShapesDemoApp:
             fit=fit,
             trigger_label="SYNTHETIC [N]",
             latency_ms=elapsed_ms,
+            debug_info=dbg,
         )
         self.records.append(record)
         return record
@@ -502,6 +513,20 @@ class ShapesDemoApp:
             self.classify_on_release = not self.classify_on_release
         elif key in (ord("d"), ord("D")):
             self.show_debug_points = not self.show_debug_points
+        elif key in (ord("m"), ord("M")):
+            if self.recognizer.ml_classifier is None:
+                self.recognizer.ml_classifier = ShapeMLClassifier()
+                self.recognizer.use_ml_classifier = True
+            else:
+                self.recognizer.ml_classifier = None
+                self.recognizer.use_ml_classifier = False
+            self.reclassify_history()
+        elif key == ord(","):
+            self.recognizer.ml_weight = max(0.0, round(self.recognizer.ml_weight - 0.05, 2))
+            self.reclassify_history()
+        elif key == ord("."):
+            self.recognizer.ml_weight = min(0.60, round(self.recognizer.ml_weight + 0.05, 2))
+            self.reclassify_history()
         elif key in (ord("n"), ord("N")):
             self.inject_synthetic_sample()
         elif key in (ord("z"), ord("Z")):
@@ -633,13 +658,18 @@ class ShapesDemoApp:
 
     def _draw_hud(self, frame: np.ndarray) -> None:
         """Render dynamic telemetry header and confidence gauge onto pre-rendered backdrop."""
-        trig_mode = "HOLD(0.55s)+RELEASE" if self.classify_on_release else "HOLD(0.55s)-ONLY"
-        view_mode = "SIDE-BY-SIDE" if self.side_by_side else "OVERLAY"
+        trig_mode = "HOLD+REL" if self.classify_on_release else "HOLD-ONLY"
+        view_mode = "SPLIT" if self.side_by_side else "OVERLAY"
+        ml_mode = (
+            f"HYBRID(w={self.recognizer.ml_weight:.2f})"
+            if (self.recognizer.ml_classifier is not None and self.recognizer.ml_weight > 0.0)
+            else "PURE-GEOM"
+        )
         header = (
-            f"Dev 3 Auto-Shape Sandbox | View: {view_mode} | Trigger: {trig_mode} | "
+            f"Dev 3 Auto-Shape | {view_mode} | {trig_mode} | {ml_mode} [M ,/.] | "
             f"min_conf [/]: {self.recognizer.min_confidence:.2f} | "
-            f"circle_ratio -/+: {self.recognizer.circle_aspect_threshold:.2f} | "
-            f"Color [1-7]: {self.color_name}"
+            f"circle -/+: {self.recognizer.circle_aspect_threshold:.2f} | "
+            f"Debug [D]: {'ON' if self.show_debug_points else 'OFF'}"
         )
         cv2.putText(
             frame,
@@ -687,6 +717,23 @@ class ShapesDemoApp:
                 cv2.rectangle(frame, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), badge_color, -1)
             th_x = bar_x + int(round(bar_w * self.recognizer.min_confidence))
             cv2.line(frame, (th_x, bar_y - 3), (th_x, bar_y + bar_h + 3), (255, 255, 255), 2)
+
+            if self.show_debug_points:
+                draw_shape_debug_card(
+                    frame,
+                    last.debug_info,
+                    anchor="bottom_right",
+                    bottom_inset=42,
+                    margin=14,
+                )
+        elif self.show_debug_points:
+            draw_shape_debug_card(
+                frame,
+                None,
+                anchor="bottom_right",
+                bottom_inset=42,
+                margin=14,
+            )
 
 
 def _run_headless_self_test(app: ShapesDemoApp) -> int:

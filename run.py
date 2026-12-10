@@ -52,7 +52,7 @@ from src.contracts import (
     UIActionType,
 )
 from src.scene import SceneManager
-from src.shapes import SnapController
+from src.shapes import SnapController, draw_shape_debug_card, format_shape_debug_line
 from src.tracking import (
     GestureMode,
     TrackingPipeline,
@@ -90,6 +90,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--min-cutoff", type=float, default=1.0, help="1-Euro min cutoff Hz (ONE_EURO mode)")
     parser.add_argument("--beta", type=float, default=0.015, help="1-Euro beta (ONE_EURO mode)")
     parser.add_argument("--face", action="store_true", help="Start with Face Emoji enabled")
+    parser.add_argument("--debug", action="store_true", help="Start with Debug Overlay + Shape Debug Card enabled")
     parser.add_argument("--output-dir", type=str, default="captures", help="Clean Capture PNG folder")
     parser.add_argument("--synthetic", action="store_true", help="Blank frames, no hand (headless tests)")
     parser.add_argument("--demo", action="store_true", help="Animated simulated hand, no camera/model")
@@ -225,11 +226,12 @@ class AirBlackboardApp:
         output_dir: str = "captures",
         face_engine_factory: Optional[Callable[[], object]] = None,
         face_enabled: bool = False,
+        show_debug: bool = False,
         capture: Optional[CaptureController] = None,
     ) -> None:
         self.pipeline = pipeline
         self.scene = SceneManager(width, height)
-        self.snap = SnapController()
+        self.snap = SnapController(debug_enabled=show_debug)
         self.toolbar = AirToolbar(width, height)
         self.hud = HUDOverlay()
         self.capture = capture or CaptureController(output_dir=output_dir)
@@ -244,7 +246,8 @@ class AirBlackboardApp:
         self.canvas_mode = CanvasMode.OVERLAY
         self.auto_shape = True
         self.face_enabled = False
-        self.show_debug = False
+        self.show_debug = bool(show_debug)
+        self._last_printed_shape_debug_seq = 0
         self.tracker_mode = getattr(pipeline, "mode", TrackerMode.KALMAN)
         self.gesture_mode = getattr(pipeline, "gesture_mode", GestureMode.ONE_FINGER)
 
@@ -301,6 +304,7 @@ class AirBlackboardApp:
             self.set_tracker_mode(TRACKER_MODES[(TRACKER_MODES.index(self.tracker_mode) + 1) % len(TRACKER_MODES)])
         elif t is UIActionType.TOGGLE_DEBUG_OVERLAY:
             self.show_debug = not self.show_debug
+            self.snap.set_debug_enabled(self.show_debug)
         elif t is UIActionType.UNDO:
             self._finish_gesture()
             self.scene.undo()
@@ -474,6 +478,13 @@ class AirBlackboardApp:
                 self.scene.continue_stroke(pt)
             self.snap.update(tracking, ToolType.PEN,
                              raw_points=self.scene.active_stroke_points, scene=self.scene)
+            if (
+                self.show_debug
+                and self.snap.last_debug is not None
+                and self.snap.debug_sequence != self._last_printed_shape_debug_seq
+            ):
+                self._last_printed_shape_debug_seq = self.snap.debug_sequence
+                print(format_shape_debug_line(self.snap.last_debug))
         else:
             self.scene.erase_at(pt, self.eraser_size / 2.0)
 
@@ -522,6 +533,14 @@ class AirBlackboardApp:
         self.toolbar.draw(display, state)
         self.hud.draw(display, tracking, state, fps=fps, flash_alpha=self.capture.flash_alpha(now),
                       top_inset=self.toolbar.toolbar_rect[3])
+        if self.show_debug:
+            draw_shape_debug_card(
+                display,
+                self.snap.last_debug,
+                anchor="bottom_right",
+                bottom_inset=self.hud.status_bar_height + 12,
+                margin=12,
+            )
         return display
 
     def close(self) -> None:
@@ -598,6 +617,7 @@ def main(argv=None) -> int:
         output_dir=args.output_dir,
         face_engine_factory=lambda: _make_face_engine(args.face_model),
         face_enabled=args.face,
+        show_debug=args.debug,
     )
     if not headless:
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
