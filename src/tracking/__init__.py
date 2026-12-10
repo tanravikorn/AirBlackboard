@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, List
 
 from .kalman_estimator import KalmanConfig, KalmanEstimate, KalmanLandmarkEstimator
 from .kinematics import Hand3DPose, generate_simulated_hand_pose
-from .pipeline import GestureMode, TrackingPipeline, TrackingPipelineConfig
+from .pipeline import TrackingPipeline, TrackingPipelineConfig
 
 if TYPE_CHECKING:
     from .detector import RawHandDetection, RawHandDetector
@@ -31,7 +31,6 @@ __all__ = [
     "KalmanConfig",
     "KalmanEstimate",
     "KalmanLandmarkEstimator",
-    "GestureMode",
     "TrackingPipeline",
     "TrackingPipelineConfig",
     "RawHandDetection",
