@@ -1587,7 +1587,7 @@ def test_face_module_has_no_cross_module_dependency() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module)
     src_modules = {m for m in modules if m.startswith("src")}
-    assert src_modules <= {"src.contracts", "src.face.emoji_renderer", "src.face.hsemotion"}, src_modules
+    assert src_modules <= {"src.contracts", "src.face.emoji_renderer", "src.face.expression_classifier"}, src_modules
 
 
 # ===========================================================================
@@ -1935,6 +1935,127 @@ def test_sad_fallback_face_has_a_blue_tear() -> None:
     blue = (sad[..., 0] > 180) & (sad[..., 2] < 120) & (sad[..., 3] > 200)
     assert blue.sum() > 30
     assert not np.array_equal(sad, neutral)
+
+
+# --- Optional sad-face CNN (OpenCV Zoo MobileFaceNet FER) -------------------
+
+import src.face.expression_classifier as fer_module
+from src.face import ExpressionClassifier
+
+
+def _face_points_5(center=(320.0, 240.0), eye_span=100.0):
+    pts = _face_points(center=center, eye_span=eye_span)
+    cx, cy = center
+    pts[1] = (cx, cy + 0.4 * eye_span)                       # nose tip
+    pts[61] = (cx - 0.4 * eye_span, cy + 0.8 * eye_span)    # mouth corners
+    pts[291] = (cx + 0.4 * eye_span, cy + 0.8 * eye_span)
+    return pts
+
+
+def test_five_points_order_is_mirror_safe() -> None:
+    pts = _face_points_5()
+    five = fer_module.five_points(pts)
+    assert five.shape == (5, 2) and five.dtype == np.float32
+    assert five[0, 0] < five[1, 0] and five[3, 0] < five[4, 0]  # left before right on screen
+    mirrored = pts.copy()
+    mirrored[:, 0] = 640 - mirrored[:, 0]
+    m5 = fer_module.five_points(mirrored)
+    assert m5[0, 0] < m5[1, 0] and m5[3, 0] < m5[4, 0]
+    assert fer_module.five_points(pts[:100]) is None
+    bad = pts.copy(); bad[1] = (np.nan, 0)
+    assert fer_module.five_points(bad) is None
+
+
+def test_align_face_maps_points_onto_template() -> None:
+    frame = np.zeros((480, 640, 3), np.uint8)
+    five = fer_module.five_points(_face_points_5())
+    for x, y in five:
+        cv2.circle(frame, (int(x), int(y)), 4, (255, 255, 255), -1)
+    face = fer_module.align_face(frame, five)
+    assert face.shape == (112, 112, 3)
+    # the bright dots land near the template positions
+    for tx, ty in fer_module.ARCFACE_TEMPLATE:
+        assert face[int(ty) - 4:int(ty) + 5, int(tx) - 4:int(tx) + 5].max() > 100
+    assert fer_module.align_face(np.zeros((480, 640, 4), np.uint8), five).shape == (112, 112, 3)
+
+
+class _FakeNet:
+    def __init__(self, logits) -> None:
+        self.logits = np.asarray(logits, np.float32).reshape(1, -1)
+        self.blobs = []
+
+    def setInput(self, blob):
+        self.blobs.append(blob)
+
+    def forward(self):
+        return self.logits
+
+
+def test_classifier_softmaxes_logits() -> None:
+    logits = [0, 0, 0, 0, 0, 3.0, 0]
+    clf = ExpressionClassifier(net=_FakeNet(logits))
+    probs = clf.predict(FRAME, _face_points_5())
+    assert set(probs) == set(fer_module.FER_LABELS)
+    assert sum(probs.values()) == pytest.approx(1.0)
+    assert max(probs, key=probs.get) == "sad"
+    blob = clf._net.blobs[0]
+    assert blob.shape == (1, 3, 112, 112) and blob.min() >= -1.0 and blob.max() <= 1.0
+
+
+def test_classifier_disabled_without_model_and_on_bad_input() -> None:
+    clf = ExpressionClassifier("missing/fer.onnx")
+    assert not clf.enabled and "not found" in clf.disabled_reason
+    assert clf.predict(FRAME, _face_points_5()) is None
+    assert ExpressionClassifier(net=_FakeNet([1, 2, 3])).predict(FRAME, _face_points_5()) is None
+    assert ExpressionClassifier(net=_FakeNet([0] * 7)).predict(FRAME, np.zeros((10, 2))) is None
+
+
+def test_map_blendshapes_uses_cnn_sad_probability() -> None:
+    assert map_blendshapes({}, sad_prob=0.8)[0] == "sad"
+    assert map_blendshapes({}, sad_prob=face_module.SAD_PROB_MIN)[0] == "neutral"  # strict
+    assert map_blendshapes({}, sad_prob=None)[0] == "neutral"
+    # clear blendshape expressions still win over the CNN
+    assert map_blendshapes({"mouthSmileLeft": 0.6, "mouthSmileRight": 0.6}, sad_prob=0.9)[0] == "smile"
+    assert map_blendshapes({"jawOpen": 0.8}, sad_prob=0.9)[0] == "surprise"
+
+
+def test_engine_smooths_cnn_sad_probability() -> None:
+    class _Seq:
+        enabled = True
+
+        def __init__(self, ps):
+            self.ps = list(ps)
+
+        def predict(self, frame, pts):
+            return {"sad": self.ps.pop(0)}
+
+    fake = _FakeFaceLandmarker(points=_face_points_5(), scores={})
+    engine = FaceEmojiEngine(landmarker=fake, infer_every=1, classifier=_Seq([0.9, 0.0, 0.9, 0.9]))
+    exprs = [engine.process(FRAME, i / 30).expression for i in range(4)]
+    # 0.9 -> sad; one 0.0 frame drops the EMA to 0.45 (not > 0.45) -> neutral; recovers next frame
+    assert exprs == ["sad", "neutral", "sad", "sad"]
+
+
+def test_engine_without_cnn_by_default_when_landmarker_injected() -> None:
+    engine, _ = _engine(points=_face_points(), scores={})
+    assert engine.classifier is None
+
+
+@pytest.mark.skipif(not os.path.isfile(fer_module.FER_MODEL_PATH), reason="FER model not downloaded")
+def test_real_fer_model_loads_and_is_fast() -> None:
+    clf = ExpressionClassifier()
+    assert clf.enabled
+    frame = np.random.default_rng(0).integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    pts = _face_points_5()
+    clf.predict(frame, pts)  # warm-up
+    t0 = time.perf_counter()
+    for _ in range(10):
+        probs = clf.predict(frame, pts)
+    ms = (time.perf_counter() - t0) / 10 * 1000
+    assert sum(probs.values()) == pytest.approx(1.0, abs=1e-5)
+    assert ms < 25.0, ms
+
+
 # ===========================================================================
 # Open palm -> fist capture gesture (src/capture/hand_gesture.py + run.py)
 # ===========================================================================
