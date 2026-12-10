@@ -70,6 +70,12 @@ from src.ui import AirToolbar, HUDOverlay
 WINDOW_NAME = "AirBlackboard v2"
 CANVAS_MODES = (CanvasMode.OVERLAY, CanvasMode.SPLIT, CanvasMode.FULL_CANVAS)
 TRACKER_MODES = (TrackerMode.KALMAN, TrackerMode.ONE_EURO, TrackerMode.RAW)
+FACE_BACKENDS = ("blendshapes", "hsemotion", "hybrid")
+_FACE_BACKEND_LABELS = {
+    "blendshapes": "MediaPipe Blendshapes",
+    "hsemotion": "HSEmotion (ONNX)",
+    "hybrid": "Hybrid (MediaPipe + HSEmotion)",
+}
 BRUSH_RANGE = (1, 40)
 BRUSH_STEP = 2
 ERASER_RANGE = (8, 120)
@@ -86,6 +92,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Path to hand landmarker model")
     parser.add_argument("--face-model", type=str, default="models/face_landmarker.task",
                         help="Path to optional face landmarker model")
+    parser.add_argument("--face-backend", choices=list(FACE_BACKENDS), default="hybrid",
+                        help="Face emotion backend: hybrid (default), blendshapes, or hsemotion")
+    parser.add_argument("--hsemotion-model", type=str, default="models/enet_b0_8_best_vgaf.onnx",
+                        help="Path to optional HSEmotion ONNX model")
     parser.add_argument("--no-flip", action="store_true", help="Do not mirror the camera feed")
     parser.add_argument("--tracker", choices=[m.value.lower() for m in TRACKER_MODES], default="kalman",
                         help="Initial tracker mode (default: kalman)")
@@ -210,10 +220,18 @@ class NoHandDetector:
 # Application
 # ---------------------------------------------------------------------------
 
-def _make_face_engine(model_path: str):
+def _make_face_engine(
+    model_path: str,
+    backend: str = "hybrid",
+    hsemotion_model_path: str = "models/enet_b0_8_best_vgaf.onnx",
+):
     from src.face import FaceEmojiEngine
 
-    return FaceEmojiEngine(model_path=model_path)
+    return FaceEmojiEngine(
+        model_path=model_path,
+        backend=backend,
+        hsemotion_model_path=hsemotion_model_path,
+    )
 
 
 class AirBlackboardApp:
@@ -232,6 +250,7 @@ class AirBlackboardApp:
         output_dir: str = "captures",
         face_engine_factory: Optional[Callable[[], object]] = None,
         face_enabled: bool = False,
+        face_backend: str = "hybrid",
         show_debug: bool = False,
         gesture_capture: bool = True,
         swipe_undo: bool = True,
@@ -260,6 +279,7 @@ class AirBlackboardApp:
         self.canvas_mode = CanvasMode.OVERLAY
         self.auto_shape = True
         self.face_enabled = False
+        self.face_backend = face_backend
         self.show_debug = bool(show_debug)
         self._last_printed_shape_debug_seq = 0
         self.tracker_mode = getattr(pipeline, "mode", TrackerMode.KALMAN)
@@ -364,8 +384,40 @@ class AirBlackboardApp:
         if enabled and not self.face_enabled:
             # Optional plugin: say why on screen, keep everything else running.
             self.capture.toast.show("Face emoji unavailable: run scripts/setup_models.py --with-face", now)
+        elif self.face_enabled and hasattr(engine, "set_backend"):
+            ok = engine.set_backend(self.face_backend)
+            self.face_backend = getattr(engine, "backend", self.face_backend)
+            if not ok:
+                self.capture.toast.show(
+                    "HSEmotion unavailable: run scripts/setup_models.py --with-hsemotion (using Blendshapes)",
+                    now,
+                )
         if not self.face_enabled:
             self.face_state = FaceEmojiState(detected=False)
+
+    def cycle_face_backend(self, now: float = 0.0) -> str:
+        """Cycle Face Emoji emotion backend (`blendshapes` -> `hsemotion` -> `hybrid`)."""
+        if self.face_enabled and self._face_engine is None and self._face_factory is not None:
+            self._face_engine = self._face_factory()
+        engine = self._face_engine
+        if engine is not None and hasattr(engine, "cycle_backend"):
+            active, ok = engine.cycle_backend()
+            self.face_backend = active
+            if ok:
+                label = _FACE_BACKEND_LABELS.get(active, active)
+                self.capture.toast.show(f"Face backend: {label}", now)
+            else:
+                self.capture.toast.show(
+                    "HSEmotion unavailable: run scripts/setup_models.py --with-hsemotion",
+                    now,
+                )
+            return self.face_backend
+
+        idx = FACE_BACKENDS.index(self.face_backend) if self.face_backend in FACE_BACKENDS else 0
+        self.face_backend = FACE_BACKENDS[(idx + 1) % len(FACE_BACKENDS)]
+        hint = "" if self.face_enabled else " (press F to enable Face Emoji)"
+        self.capture.toast.show(f"Face backend set to {self.face_backend}{hint}", now)
+        return self.face_backend
 
     @property
     def face_available(self) -> bool:
@@ -408,6 +460,9 @@ class AirBlackboardApp:
             return True
         if lower == ord("h"):
             self.hud.toggle_help()
+            return True
+        if lower == ord("b"):
+            self.cycle_face_backend(now)
             return True
         action = self.KEY_ACTIONS.get(lower)
         if action is None:
@@ -681,8 +736,11 @@ def main(argv=None) -> int:
     app = AirBlackboardApp(
         width, height, pipeline,
         output_dir=args.output_dir,
-        face_engine_factory=lambda: _make_face_engine(args.face_model),
+        face_engine_factory=lambda: _make_face_engine(
+            args.face_model, args.face_backend, args.hsemotion_model
+        ),
         face_enabled=args.face,
+        face_backend=args.face_backend,
         show_debug=args.debug,
         gesture_capture=not args.no_gesture_capture,
         swipe_undo=not args.no_swipe,

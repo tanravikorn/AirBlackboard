@@ -3,10 +3,11 @@
 setup_models.py - Cross-platform MediaPipe model downloader and verifier for AirBlackboard.
 
 Usage:
-    python scripts/setup_models.py               # Ensure required hand_landmarker.task exists
-    python scripts/setup_models.py --with-face   # Also download optional face_landmarker.task
-    python scripts/setup_models.py --check       # Verify local models without downloading
-    python scripts/setup_models.py --force       # Re-download requested models cleanly
+    python scripts/setup_models.py                   # Ensure required hand_landmarker.task exists
+    python scripts/setup_models.py --with-face       # Also download optional face_landmarker.task
+    python scripts/setup_models.py --with-hsemotion  # Also download optional HSEmotion ONNX + face model
+    python scripts/setup_models.py --check           # Verify local models without downloading
+    python scripts/setup_models.py --force           # Re-download requested models cleanly
 """
 
 from __future__ import annotations
@@ -51,6 +52,16 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
         ),
         required=False,
         min_bytes=1_000_000,
+    ),
+    "hsemotion": ModelSpec(
+        name="HSEmotion EfficientNet-B0 8-Class AffectNet (ONNX)",
+        filename="enet_b0_8_best_vgaf.onnx",
+        url=(
+            "https://github.com/sb-ai-lab/EmotiEffLib/raw/main/"
+            "models/affectnet_emotions/onnx/enet_b0_8_best_vgaf.onnx"
+        ),
+        required=False,
+        min_bytes=5_000_000,
     ),
 }
 
@@ -138,6 +149,11 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
         help="Also download/verify optional face_landmarker.task for Expression Face Emoji",
     )
     parser.add_argument(
+        "--with-hsemotion",
+        action="store_true",
+        help="Also download/verify optional enet_b0_8_best_vgaf.onnx (and face_landmarker.task)",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Verify local models without downloading anything",
@@ -152,7 +168,11 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
 
 def main(argv: List[str] | None = None) -> int:
     args = parse_args(argv)
-    keys = ["hand", "face"] if args.with_face else ["hand"]
+    keys = ["hand"]
+    if args.with_face or args.with_hsemotion:
+        keys.append("face")
+    if args.with_hsemotion:
+        keys.append("hsemotion")
 
     if args.check:
         all_ok = True
@@ -164,8 +184,7 @@ def main(argv: List[str] | None = None) -> int:
             else:
                 tag = "MISSING (REQUIRED)" if spec.required else "MISSING (OPTIONAL)"
                 print(f"[{tag}] {spec.filename} -> expected at {path}")
-                if spec.required or args.with_face:
-                    all_ok = False
+                all_ok = False
         return 0 if all_ok else 1
 
     success = True
