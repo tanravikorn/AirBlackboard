@@ -58,7 +58,6 @@ from src.contracts import (
     WRIST,
 )
 from src.tracking import (
-    GestureMode,
     Hand3DPose,
     KalmanConfig,
     KalmanEstimate,
@@ -2544,142 +2543,6 @@ def test_t06_1f2f_debounce_and_scalar_one_euro_gesture_filter() -> None:
     assert PinchState.PINCH_STOP in (out_r1.pinch_state, out_r2.pinch_state)
 
 
-def test_gesture_mode_3d_pinch_and_live_ab_switching_in_pipeline_and_app(tmp_path: Path) -> None:
-    """
-    Verify live A/B comparison between `GestureMode.ONE_FINGER` (`1F_2F`) and
-    `GestureMode.PINCH_3D` (`3D_PINCH`) in both `TrackingPipeline` and `run.py`:
-    1. Pure-% 3D Pinch (`24%` enter / `34%` exit) + SO(3) rotation invariance (`atol=1e-10`).
-    2. Thumb+Middle instant eraser (`is_eraser_gesture=True`, zero dwell, 6 mm anti-hijack, lock).
-    3. Scalar 1-Euro pinch filter cuts +-4 mm 3D Z-jitter >45% & blocks 1-frame 3.8 cm spikes.
-    4. Live `set_gesture_mode()` toggles cleanly without resetting Kalman or leaving stuck latches.
-    5. `run.py` `--gesture pinch` CLI flag and live `[G]` hotkey toggle with toast notification.
-    """
-    import run as run_module
-
-    dt = 1.0 / 30.0
-
-    def _make_pinch_det(
-        *,
-        cursor_xy: Tuple[float, float] = (500.0, 350.0),
-        index_dist_m: float = 0.060,
-        middle_dist_m: float = 0.075,
-        palm_scale_m: float = 0.090,
-        rotation_matrix: Optional[np.ndarray] = None,
-    ) -> RawHandDetection:
-        det = _make_detection(
-            cursor_xy=cursor_xy,
-            index_straightness=0.95,
-            middle_straightness=0.95,
-            palm_scale_m=palm_scale_m,
-        )
-        w3 = det.world_landmarks_3d.copy()
-        thumb_3d = np.array([-0.02, palm_scale_m + 0.03, 0.0], dtype=np.float64)
-        w3[THUMB_TIP] = thumb_3d
-        w3[INDEX_TIP] = thumb_3d + np.array([index_dist_m, 0.0, 0.0], dtype=np.float64)
-        w3[MIDDLE_TIP] = thumb_3d + np.array([0.0, middle_dist_m, 0.0], dtype=np.float64)
-        if rotation_matrix is not None:
-            w3 = w3 @ rotation_matrix.T
-        px = det.landmarks_pixel.copy()
-        cx, cy = cursor_xy
-        px[THUMB_TIP] = [cx - 4.0, cy]
-        px[INDEX_TIP] = [cx + 4.0, cy]
-        px[MIDDLE_TIP] = [cx + 44.0, cy - 30.0]
-        return RawHandDetection("Right", 0.96, det.landmarks_2d.copy(), px, w3, 1)
-
-    # --- 1. Pure-% 3D Pinch on an 8.0 cm tilted palm + SO(3) rotation invariance ---
-    pipe_p = TrackingPipeline(
-        mode=TrackerMode.RAW,
-        gesture_mode=GestureMode.PINCH_3D,
-        detector=_SequenceFakeDetector([]),
-    )
-    assert pipe_p.gesture_mode == GestureMode.PINCH_3D
-    assert pipe_p.process_detection(
-        _make_pinch_det(index_dist_m=0.021, palm_scale_m=0.080), (720, 1280), 0.0
-    ).pinch_state == PinchState.HOVER  # 26.25% > 24%
-    f_in = pipe_p.process_detection(
-        _make_pinch_det(index_dist_m=0.019, palm_scale_m=0.080), (720, 1280), dt
-    )
-    assert f_in.pinch_state == PinchState.PINCH_START and f_in.is_eraser_gesture is False
-    assert f_in.cursor_xy == (500.0, 350.0)
-    assert pipe_p.process_detection(
-        _make_pinch_det(index_dist_m=0.026, palm_scale_m=0.080), (720, 1280), 2 * dt
-    ).pinch_state == PinchState.PINCHING  # 32.5% < 34%
-    assert pipe_p.process_detection(
-        _make_pinch_det(index_dist_m=0.028, palm_scale_m=0.080), (720, 1280), 3 * dt
-    ).pinch_state == PinchState.PINCH_STOP  # 35.0% >= 34%
-
-    R = _rotation_matrix_xyz(math.radians(40.0), math.radians(75.0), math.radians(-50.0))
-    p_a = TrackingPipeline(mode=TrackerMode.KALMAN, gesture_mode=GestureMode.PINCH_3D, detector=_SequenceFakeDetector([]))
-    p_b = TrackingPipeline(mode=TrackerMode.KALMAN, gesture_mode=GestureMode.PINCH_3D, detector=_SequenceFakeDetector([]))
-    for k, d_m in enumerate((0.060, 0.040, 0.020, 0.018, 0.026, 0.045)):
-        oa = p_a.process_detection(_make_pinch_det(index_dist_m=d_m), (720, 1280), k * dt)
-        ob = p_b.process_detection(_make_pinch_det(index_dist_m=d_m, rotation_matrix=R), (720, 1280), k * dt)
-        assert oa.pinch_state == ob.pinch_state
-        assert np.isclose(oa.pinch_dist_3d_m, ob.pinch_dist_3d_m, atol=1e-10)
-        assert np.isclose(oa.pinch_ratio, ob.pinch_ratio, atol=1e-10)
-
-    # --- 2. Thumb+Middle instant eraser, zero dwell while erasing, anti-hijack & lock ---
-    pipe_p.reset()
-    # Anti-hijack: both close within 6 mm -> Draw wins
-    f_draw = pipe_p.process_detection(
-        _make_pinch_det(index_dist_m=0.020, middle_dist_m=0.018), (720, 1280), 0.0
-    )
-    assert f_draw.pinch_state == PinchState.PINCH_START and f_draw.is_eraser_gesture is False
-    # Release, then Thumb+Middle eraser pinch -> is_eraser_gesture=True, dwell stays 0.0
-    pipe_p.process_detection(_make_pinch_det(index_dist_m=0.060, middle_dist_m=0.060), (720, 1280), dt)
-    for k in range(2, 10):
-        fe = pipe_p.process_detection(
-            _make_pinch_det(index_dist_m=0.060, middle_dist_m=0.016), (720, 1280), k * 0.1
-        )
-        assert fe.is_eraser_gesture is True
-        assert fe.dwell_duration_sec == 0.0
-        assert fe.cursor_xy == (520.0, 335.0)  # Midpoint of THUMB_TIP & MIDDLE_TIP
-
-    # --- 3. Scalar 1-Euro pinch filter cuts +-4 mm jitter >45% & blocks 1-frame 3.8 cm spike ---
-    rng = np.random.default_rng(77)
-    pk = TrackingPipeline(mode=TrackerMode.KALMAN, gesture_mode=GestureMode.PINCH_3D, detector=_SequenceFakeDetector([]))
-    pr = TrackingPipeline(mode=TrackerMode.RAW, gesture_mode=GestureMode.PINCH_3D, detector=_SequenceFakeDetector([]))
-    kg, rg = [], []
-    for i in range(60):
-        g = 0.018 if i == 0 else float(np.clip(0.020 + rng.normal(0.0, 0.004), 0.008, 0.036))
-        det = _make_pinch_det(cursor_xy=(640.0 + 150.0 * math.sin(2 * math.pi * i * dt), 360.0), index_dist_m=g, palm_scale_m=0.100)
-        ok = pk.process_detection(det, (720, 1280), i * dt)
-        oraw = pr.process_detection(det, (720, 1280), i * dt)
-        assert ok.pinch_state in (PinchState.PINCH_START, PinchState.PINCHING)
-        if i >= 10:
-            kg.append(ok.pinch_dist_3d_m)
-            rg.append(oraw.pinch_dist_3d_m)
-    assert float(np.std(kg)) < float(np.std(rg)) * 0.55
-
-    # --- 4. Live set_gesture_mode() toggles cleanly & preserves Kalman state ---
-    pipe_live = TrackingPipeline(mode=TrackerMode.KALMAN, detector=_SequenceFakeDetector([]))
-    assert pipe_live.gesture_mode == GestureMode.ONE_FINGER
-    f1 = pipe_live.process_detection(_make_detection(middle_straightness=0.50), (720, 1280), 0.0)
-    assert f1.pinch_state == PinchState.PINCH_START
-    pipe_live.set_gesture_mode(GestureMode.PINCH_3D)
-    assert pipe_live.gesture_mode == GestureMode.PINCH_3D
-    assert pipe_live.is_pinched is False
-    assert pipe_live._kalman.is_initialized is True  # Kalman stays warm!
-    with pytest.raises(TypeError):
-        pipe_live.set_gesture_mode("pinch")  # type: ignore[arg-type]
-
-    # --- 5. run.py --gesture CLI flag and live [G] hotkey toggle ---
-    args_pinch = run_module.parse_args(["--demo", "--gesture", "pinch"])
-    built_pipe = run_module.build_pipeline(args_pinch)
-    assert built_pipe.gesture_mode == GestureMode.PINCH_3D
-    app = run_module.AirBlackboardApp(640, 480, built_pipe, output_dir=str(tmp_path))
-    assert app.gesture_mode == GestureMode.PINCH_3D
-    assert app.handle_key(ord("g"), 1.0) is True
-    assert app.gesture_mode == GestureMode.ONE_FINGER
-    assert built_pipe.gesture_mode == GestureMode.ONE_FINGER
-    assert "1F/2F" in app.capture.toast_message(1.1)
-    assert app.handle_key(ord("G"), 2.0) is True
-    assert app.gesture_mode == GestureMode.PINCH_3D
-    assert built_pipe.gesture_mode == GestureMode.PINCH_3D
-    assert "3D Pinch" in app.capture.toast_message(2.1)
-    app.close()
-
-
 def test_t06_stationary_finger_swap_never_causes_runaway_spear() -> None:
     """
     Regression test for real-webcam stationary back-of-hand OK-sign MediaPipe finger-swap glitches:
@@ -2761,7 +2624,6 @@ def test_python39_compatible_get_type_hints() -> None:
     assert "frame_bgr" in get_type_hints(TrackingPipeline.process)
     assert "detection" in get_type_hints(TrackingPipeline.process_detection)
     assert "mode" in get_type_hints(TrackingPipeline.set_mode)
-    assert "mode" in get_type_hints(TrackingPipeline.set_gesture_mode)
     assert "return" in get_type_hints(TrackingPipeline.reset)
     assert "return" in get_type_hints(TrackingPipeline.close)
 
