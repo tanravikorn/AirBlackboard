@@ -64,31 +64,52 @@ STATUS_COLORS: Dict[TrackingStatus, Color] = {
     TrackingStatus.LOST: (140, 140, 140),      # gray
 }
 MODE_COLORS: Dict[TrackerMode, Color] = {
-    TrackerMode.KALMAN: (255, 170, 40),
-    TrackerMode.ONE_EURO: (200, 110, 255),
-    TrackerMode.RAW: (185, 185, 185),
+    TrackerMode.KALMAN: (250, 165, 96),     # sky-400
+    TrackerMode.ONE_EURO: (250, 139, 167),  # violet-400
+    TrackerMode.RAW: (184, 163, 148),       # slate-400
+}
+MODE_NAMES: Dict[TrackerMode, str] = {
+    TrackerMode.KALMAN: "Kalman",
+    TrackerMode.ONE_EURO: "1-Euro",
+    TrackerMode.RAW: "Raw",
 }
 
+# --- Theme (BGR): dark glass + one indigo accent (kept in sync with toolbar.py)
+ACCENT: Color = (241, 102, 99)          # indigo-500
+ACCENT_SOFT: Color = (252, 180, 165)    # indigo-300
+SUCCESS: Color = (94, 197, 34)          # green-500
+WARNING: Color = (11, 158, 245)         # amber-500
+DANGER: Color = (94, 63, 244)           # rose-500
+
 # --- Lasso / SelectionBox --------------------------------------------------
-LASSO_COLOR: Color = (255, 200, 80)
-SELECTION_BORDER: Color = (255, 170, 40)
-SELECTION_BORDER_HOVER: Color = (255, 220, 120)
+LASSO_COLOR: Color = ACCENT_SOFT
+SELECTION_BORDER: Color = ACCENT
+SELECTION_BORDER_HOVER: Color = ACCENT_SOFT
 HANDLE_FILL: Color = (250, 250, 250)
-HANDLE_HOVER: Color = (0, 230, 255)
-HANDLE_RING: Color = (255, 170, 40)
-DELETE_FILL: Color = (50, 50, 210)
-DELETE_HOVER: Color = (90, 90, 255)
+HANDLE_HOVER: Color = ACCENT_SOFT
+HANDLE_RING: Color = ACCENT
+DELETE_FILL: Color = DANGER
+DELETE_HOVER: Color = (133, 113, 251)   # rose-400
 DELETE_GLYPH: Color = (255, 255, 255)
 
 # --- General chrome --------------------------------------------------------
-PANEL_BG: Color = (20, 20, 25)
-PANEL_BORDER: Color = (80, 80, 90)
-TEXT: Color = (225, 225, 225)
-TEXT_DIM: Color = (165, 165, 175)
-ACCENT: Color = (0, 240, 255)
-DWELL_TRACK: Color = (90, 90, 90)
-DWELL_ARC: Color = (120, 255, 160)
-ERASER_COLOR: Color = (0, 140, 255)
+PANEL_BG: Color = (24, 19, 17)
+PANEL_ALPHA = 0.74
+PANEL_BORDER: Color = (72, 64, 60)
+PANEL_RADIUS = 12
+TEXT: Color = (240, 238, 236)
+TEXT_DIM: Color = (165, 158, 152)
+TEXT_FAINT: Color = (120, 113, 108)
+TRACK: Color = (70, 62, 58)
+DWELL_TRACK: Color = (200, 200, 200)
+DWELL_ARC: Color = SUCCESS
+ERASER_COLOR: Color = WARNING
+SHADOW: Color = (20, 20, 20)
+SKELETON_BONE: Color = (235, 232, 230)
+SKELETON_JOINT: Color = (255, 255, 255)
+STATUS_GOOD: Color = (172, 239, 134)   # green-300
+STATUS_WARN: Color = (77, 211, 252)    # amber-300
+STATUS_BAD: Color = (175, 164, 253)    # rose-300
 
 STATUS_BAR_H = 32
 DEFAULT_DWELL_RING_MIN_SEC = 0.15
@@ -129,9 +150,80 @@ def _blend_rect(frame: np.ndarray, rect: Rect, color: Color, alpha: float) -> No
     cv2.addWeighted(fill, alpha, roi, 1.0 - alpha, 0.0, dst=roi)
 
 
-def _panel(frame: np.ndarray, rect: Rect, alpha: float = 0.78, border: Color = PANEL_BORDER) -> None:
-    _blend_rect(frame, rect, PANEL_BG, alpha)
-    cv2.rectangle(frame, (rect[0], rect[1]), (rect[2] - 1, rect[3] - 1), border, 1)
+def _rounded_rect(img: np.ndarray, rect: Rect, radius: int, color, thickness: int = -1,
+                  line_type: int = AA) -> None:
+    """Rounded rectangle with inclusive corners `rect=(x1, y1, x2, y2)`; thickness -1 fills."""
+    x1, y1, x2, y2 = (int(v) for v in rect)
+    if x2 <= x1 or y2 <= y1:
+        return
+    r = int(max(0, min(radius, (x2 - x1) // 2, (y2 - y1) // 2)))
+    corners = ((x1 + r, y1 + r, 180.0), (x2 - r, y1 + r, 270.0), (x2 - r, y2 - r, 0.0), (x1 + r, y2 - r, 90.0))
+    if thickness < 0:
+        cv2.rectangle(img, (x1 + r, y1), (x2 - r, y2), color, -1)
+        cv2.rectangle(img, (x1, y1 + r), (x2, y2 - r), color, -1)
+        if r > 0:
+            for cx, cy, _ in corners:
+                cv2.circle(img, (cx, cy), r, color, -1, line_type)
+        return
+    cv2.line(img, (x1 + r, y1), (x2 - r, y1), color, thickness, line_type)
+    cv2.line(img, (x1 + r, y2), (x2 - r, y2), color, thickness, line_type)
+    cv2.line(img, (x1, y1 + r), (x1, y2 - r), color, thickness, line_type)
+    cv2.line(img, (x2, y1 + r), (x2, y2 - r), color, thickness, line_type)
+    if r > 0:
+        for cx, cy, start in corners:
+            cv2.ellipse(img, (cx, cy), (r, r), start, 0.0, 90.0, color, thickness, line_type)
+
+
+def _blend_rounded(frame: np.ndarray, rect: Rect, radius: int, color: Color, alpha: float) -> None:
+    """Alpha-fill a rounded rect (x2/y2 exclusive), touching only its clipped ROI.
+
+    Weight maps and solid fills are cached per (size, clip, radius, alpha, color),
+    so the per-frame cost is a single `cv2.blendLinear` call on the ROI.
+    """
+    h, w = frame.shape[:2]
+    x1, y1 = max(int(rect[0]), 0), max(int(rect[1]), 0)
+    x2, y2 = min(int(rect[2]), w), min(int(rect[3]), h)
+    if x2 <= x1 or y2 <= y1 or alpha <= 0.0:
+        return
+    key = (int(rect[0]) - x1, int(rect[1]) - y1, int(rect[2]) - x1, int(rect[3]) - y1,
+           x2 - x1, y2 - y1, int(radius), round(float(alpha), 3), tuple(int(c) for c in color))
+    cached = _BLEND_CACHE.get(key)
+    if cached is None:
+        if len(_BLEND_CACHE) > 128:
+            _BLEND_CACHE.clear()
+        mask = np.zeros((y2 - y1, x2 - x1), np.uint8)
+        _rounded_rect(mask, (key[0], key[1], key[2] - 1, key[3] - 1), radius, 255, -1)
+        fg = mask.astype(np.float32) * (min(float(alpha), 1.0) / 255.0)
+        solid = np.empty((y2 - y1, x2 - x1, 3), np.uint8)
+        solid[:] = key[-1]
+        cached = _BLEND_CACHE[key] = (1.0 - fg, fg, solid)
+    w_bg, w_fg, solid = cached
+    roi = frame[y1:y2, x1:x2]
+    roi[:] = cv2.blendLinear(roi, solid, w_bg, w_fg)
+
+
+_BLEND_CACHE: Dict[tuple, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _panel(frame: np.ndarray, rect: Rect, alpha: float = PANEL_ALPHA, border: Color = PANEL_BORDER,
+           radius: int = PANEL_RADIUS) -> None:
+    """Rounded dark-glass card with a hairline border."""
+    _blend_rounded(frame, rect, radius, PANEL_BG, alpha)
+    _rounded_rect(frame, (rect[0], rect[1], rect[2] - 1, rect[3] - 1), radius, border, 1)
+
+
+def _text(frame: np.ndarray, text: str, org: Tuple[int, int], scale: float, color: Color,
+          thickness: int = 1) -> None:
+    cv2.putText(frame, text, (int(org[0]), int(org[1])), FONT, scale, color, thickness, AA)
+
+
+def _text_w(text: str, scale: float, thickness: int = 1) -> int:
+    return cv2.getTextSize(text, FONT, scale, thickness)[0][0]
+
+
+def _pretty(value: str) -> str:
+    """'FULL_CANVAS' -> 'Full canvas'."""
+    return value.replace("_", " ").capitalize()
 
 
 def _dashed_polyline(
@@ -292,26 +384,33 @@ class HUDOverlay:
     def draw_skeleton(self, frame: np.ndarray, pose) -> None:
         pts = np.asarray(pose.landmarks_pixel, dtype=np.float64)
         z = np.asarray(pose.world_landmarks_3d, dtype=np.float64)[:, 2]
+        pinch_chains = ((1, 2, 3, 4), (5, 6, 7, 8))
+        pinch_bones = {(i, j) for ch in pinch_chains for i, j in zip(ch[:-1], ch[1:])}
+        # Dark outline under every bone keeps the white skeleton legible on bright scenes.
         for i, j in HAND_CONNECTIONS:
-            cv2.line(frame, _pt(pts[i]), _pt(pts[j]), (200, 200, 200), 2, AA)
-        for chain, color in (((1, 2, 3, 4), (255, 180, 50)), ((5, 6, 7, 8), (50, 220, 255))):
-            for i, j in zip(chain[:-1], chain[1:]):
-                cv2.line(frame, _pt(pts[i]), _pt(pts[j]), color, 3, AA)
+            cv2.line(frame, _pt(pts[i]), _pt(pts[j]), SHADOW, 4, AA)
+        for i, j in HAND_CONNECTIONS:
+            if (i, j) not in pinch_bones and (j, i) not in pinch_bones:
+                cv2.line(frame, _pt(pts[i]), _pt(pts[j]), SKELETON_BONE, 2, AA)
+        for i, j in pinch_bones:  # pinch fingers in the accent colour
+            cv2.line(frame, _pt(pts[i]), _pt(pts[j]), ACCENT, 3, AA)
         for i in range(len(pts)):
-            radius = int(np.clip(4 - z[i] * 30, 2, 8))  # nearer joints draw larger
+            radius = int(np.clip(3 - z[i] * 30, 2, 7))  # nearer joints draw larger
+            c = _pt(pts[i])
             if i in (THUMB_TIP, INDEX_TIP):
-                cv2.circle(frame, _pt(pts[i]), radius + 2, (0, 255, 255), -1, AA)
-                cv2.circle(frame, _pt(pts[i]), radius + 4, (255, 255, 255), 1, AA)
+                cv2.circle(frame, c, radius + 4, SKELETON_JOINT, 2, AA)
+                cv2.circle(frame, c, radius + 2, ACCENT, -1, AA)
             else:
-                cv2.circle(frame, _pt(pts[i]), radius, (80, 220, 100), -1, AA)
+                cv2.circle(frame, c, radius + 1, SHADOW, -1, AA)
+                cv2.circle(frame, c, radius, SKELETON_JOINT, -1, AA)
 
     def draw_gimbal(self, frame: np.ndarray, pose) -> None:
         """Isometric projection of the hand's local basis (X red, Y green, Z blue)."""
         fh, fw = frame.shape[:2]
         x1, y1, x2, y2 = self.gimbal_rect(fw, fh)
         _panel(frame, (x1, y1, x2, y2))
-        cv2.putText(frame, "3D ORIENTATION", (x1 + 10, y1 + 18), FONT, 0.38, TEXT_DIM, 1, AA)
-        ox, oy, axis_len = x1 + 62, y1 + 62, 40
+        _text(frame, "ORIENTATION", (x1 + 14, y1 + 22), 0.36, TEXT_DIM)
+        ox, oy, axis_len = x1 + 62, y1 + 68, 36
 
         def proj(v) -> Tuple[int, int]:
             v = np.asarray(v, dtype=np.float64)
@@ -319,20 +418,23 @@ class HUDOverlay:
                     int(oy + axis_len * (v[1] + 0.35 * v[2])))
 
         for vec, color, label in (
-            (pose.basis_x, (50, 50, 240), "X"),
-            (pose.basis_y, (50, 230, 80), "Y"),
-            (pose.basis_z, (255, 180, 50), "Z"),
+            (pose.basis_x, DANGER, "X"),
+            (pose.basis_y, SUCCESS, "Y"),
+            (pose.basis_z, MODE_COLORS[TrackerMode.KALMAN], "Z"),
         ):
             tip = proj(vec)
-            cv2.arrowedLine(frame, (ox, oy), tip, color, 2, AA, tipLength=0.25)
-            cv2.putText(frame, label, (tip[0] + 4, tip[1]), FONT, 0.4, color, 1, AA)
-        cv2.circle(frame, (ox, oy), 3, (255, 255, 255), -1, AA)
+            cv2.arrowedLine(frame, (ox, oy), tip, color, 2, AA, tipLength=0.22)
+            _text(frame, label, (tip[0] + 4, tip[1] + 4), 0.38, color)
+        cv2.circle(frame, (ox, oy), 3, TEXT, -1, AA)
 
-        tx, ty = x1 + 128, y1 + 42
+        tx, vx, ty = x1 + 128, x2 - 16, y1 + 50
         for k, (name, val) in enumerate(
             (("Pitch", pose.pitch_deg), ("Yaw", pose.yaw_deg), ("Roll", pose.roll_deg))
         ):
-            cv2.putText(frame, f"{name:<5} {float(val):+6.1f}", (tx, ty + 24 * k), FONT, 0.42, TEXT, 1, AA)
+            y = ty + 22 * k
+            _text(frame, name, (tx, y), 0.4, TEXT_DIM)
+            value = f"{float(val):+.1f}"
+            _text(frame, value, (vx - _text_w(value, 0.42), y), 0.42, TEXT)
 
     def draw_pinch_meter(self, frame: np.ndarray, tracking: HandTrackingFrame, top_inset: int = 0) -> None:
         fh, fw = frame.shape[:2]
@@ -341,22 +443,22 @@ class HUDOverlay:
 
         pinched = tracking.pinch_state in (PinchState.PINCH_START, PinchState.PINCHING)
         if pinched and tracking.is_eraser_gesture:
-            text, color = "PINCH (ERASER)", ERASER_COLOR
+            text, color = "Erasing", ERASER_COLOR
         elif pinched:
-            text, color = "PINCH (DRAW)", (50, 255, 100)
+            text, color = "Drawing", SUCCESS
         else:
-            text, color = "OPEN (HOVER)", (200, 200, 200)
-        cv2.putText(frame, text, (x1 + 12, y1 + 22), FONT, 0.48, color, 1, AA)
-        cv2.putText(
-            frame,
-            f"3D gap {tracking.pinch_dist_3d_m * 100.0:.1f} cm  ratio {tracking.pinch_ratio:.2f}",
-            (x1 + 12, y1 + 42), FONT, 0.38, TEXT_DIM, 1, AA,
-        )
-        bx1, by1, bx2, by2 = x1 + 12, y1 + 52, x2 - 12, y1 + 62
-        cv2.rectangle(frame, (bx1, by1), (bx2, by2), (55, 55, 60), -1)
+            text, color = "Hover", TEXT_DIM
+        cv2.circle(frame, (x1 + 20, y1 + 21), 5, color, -1, AA)
+        _text(frame, text, (x1 + 32, y1 + 27), 0.5, TEXT)
+        gap = f"{tracking.pinch_dist_3d_m * 100.0:.1f} cm"
+        _text(frame, gap, (x2 - 16 - _text_w(gap, 0.42), y1 + 27), 0.42, TEXT_DIM)
+
+        bx1, by1, bx2, by2 = x1 + 16, y1 + 40, x2 - 17, y1 + 46
+        _rounded_rect(frame, (bx1, by1, bx2, by2), 3, TRACK, -1)
         fill = int((bx2 - bx1) * min(max(tracking.pinch_progress, 0.0), 1.0))
         if fill > 0:
-            cv2.rectangle(frame, (bx1, by1), (bx1 + fill, by2), color if pinched else (255, 180, 50), -1)
+            _rounded_rect(frame, (bx1, by1, bx1 + max(fill, 6), by2), 3, color if pinched else ACCENT_SOFT, -1)
+        _text(frame, f"pinch ratio {tracking.pinch_ratio:.2f}", (x1 + 16, y1 + 63), 0.36, TEXT_FAINT)
 
     def draw_cursor(self, frame: np.ndarray, tracking: HandTrackingFrame, state: AppStateSnapshot) -> None:
         if tracking.cursor_xy is None:
@@ -367,21 +469,25 @@ class HUDOverlay:
         color = ERASER_COLOR if erasing else PALETTE.get(state.active_color_name, (255, 255, 255))
 
         if state.active_tool is ToolType.LASSO and not erasing:
-            cv2.circle(frame, c, 10, LASSO_COLOR, 1, AA)
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                cv2.line(frame, (c[0] + 5 * dx, c[1] + 5 * dy), (c[0] + 14 * dx, c[1] + 14 * dy), LASSO_COLOR, 1, AA)
+            for col, th in ((SHADOW, 3), (LASSO_COLOR, 1)):  # dark halo keeps it visible on white
+                cv2.circle(frame, c, 10, col, th, AA)
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    cv2.line(frame, (c[0] + 5 * dx, c[1] + 5 * dy), (c[0] + 15 * dx, c[1] + 15 * dy), col, th, AA)
             return
         if pinched:
             radius = max(int(state.eraser_size // 2 if erasing else state.brush_size), 2)
-            cv2.circle(frame, c, radius + 4, (255, 255, 255), 1, AA)
+            cv2.circle(frame, c, radius + 4, SHADOW, 3, AA)
+            cv2.circle(frame, c, radius + 4, SKELETON_JOINT, 1, AA)
             cv2.circle(frame, c, radius, color, 2 if erasing else -1, AA)
             return
-        cv2.circle(frame, c, 12, (255, 255, 255), 1, AA)
-        cv2.circle(frame, c, 4, color, -1, AA)
         pose = tracking.pose
         if pose is not None:
             tip = pose.middle_tip_2d if erasing else pose.index_tip_2d
-            cv2.line(frame, _pt(pose.thumb_tip_2d), _pt(tip), (150, 200, 255), 1, AA)
+            cv2.line(frame, _pt(pose.thumb_tip_2d), _pt(tip), ACCENT_SOFT, 1, AA)
+        cv2.circle(frame, c, 12, SHADOW, 4, AA)
+        cv2.circle(frame, c, 12, SKELETON_JOINT, 2, AA)
+        cv2.circle(frame, c, 5, SHADOW, -1, AA)
+        cv2.circle(frame, c, 4, color, -1, AA)
 
     def draw_dwell_ring(self, frame: np.ndarray, tracking: HandTrackingFrame) -> None:
         """Hold-to-Snap feedback: radial arc filling from 0.15 s to the snap time."""
@@ -390,9 +496,10 @@ class HUDOverlay:
         progress = self.dwell_ring_progress(tracking.dwell_duration_sec)
         c = _pt(tracking.cursor_xy)
         r = DWELL_RING_RADIUS
-        cv2.circle(frame, c, r, DWELL_TRACK, 1, AA)
-        if progress > 0.0:
-            cv2.ellipse(frame, c, (r, r), -90.0, 0.0, 360.0 * progress, DWELL_ARC, 3, AA)
+        cv2.circle(frame, c, r, SHADOW, 3, AA)
+        cv2.circle(frame, c, r, TRACK, 1, AA)
+        if progress > 0.0:  # arc is wider than its track so it visibly grows
+            cv2.ellipse(frame, c, (r, r), -90.0, 0.0, 360.0 * progress, DWELL_ARC, 5, AA)
 
     # ------------------------------------------------------ lasso & selection
     def draw_lasso(self, frame: np.ndarray, points: Sequence[Sequence[float]]) -> None:
@@ -434,7 +541,8 @@ class HUDOverlay:
         ix2, iy2 = int(math.floor(dx2)), int(math.floor(dy2))
         if ix2 >= ix1 and iy2 >= iy1:
             fill = DELETE_HOVER if hovered is ResizeHandle.DELETE else DELETE_FILL
-            cv2.rectangle(frame, (ix1, iy1), (ix2, iy2), fill, -1, cv2.LINE_8)
+            # Rounded, but LINE_8 so every painted pixel stays inside the hit rect.
+            _rounded_rect(frame, (ix1, iy1, ix2, iy2), 3, fill, -1, cv2.LINE_8)
             m = max(int((ix2 - ix1) * 0.28), 3)
             cv2.line(frame, (ix1 + m, iy1 + m), (ix2 - m, iy2 - m), DELETE_GLYPH, 2, AA)
             cv2.line(frame, (ix2 - m, iy1 + m), (ix1 + m, iy2 - m), DELETE_GLYPH, 2, AA)
@@ -485,12 +593,14 @@ class HUDOverlay:
     def _draw_debug_panel(self, frame, tracking, meas, pred, corr, top_inset: int) -> None:
         fh, fw = frame.shape[:2]
         x1, y1, x2, y2 = self.debug_panel_rect(fw, fh, top_inset)
-        _panel(frame, (x1, y1, x2, y2), alpha=0.82)
-        cv2.putText(frame, "PREDICT vs MEASURED  [D]", (x1 + 10, y1 + 20), FONT, 0.45, ACCENT, 1, AA)
+        _panel(frame, (x1, y1, x2, y2), alpha=0.8)
+        _text(frame, "PREDICT vs MEASURED", (x1 + 14, y1 + 22), 0.42, ACCENT_SOFT)
+        _text(frame, "D", (x2 - 24, y1 + 22), 0.38, TEXT_FAINT)
 
-        bx = x1 + 10
-        bx += self._badge(frame, bx, y1 + 30, tracking.tracker_mode.value, MODE_COLORS[tracking.tracker_mode]) + 8
-        self._badge(frame, bx, y1 + 30, tracking.tracking_status.value, STATUS_COLORS[tracking.tracking_status])
+        bx = x1 + 14
+        bx += self._badge(frame, bx, y1 + 30, MODE_NAMES[tracking.tracker_mode], MODE_COLORS[tracking.tracker_mode]) + 6
+        self._badge(frame, bx, y1 + 30, _pretty(tracking.tracking_status.value),
+                    STATUS_COLORS[tracking.tracking_status])
 
         def dist(a, b) -> str:
             if a is None or b is None:
@@ -502,120 +612,176 @@ class HUDOverlay:
             (PREDICTED_COLOR, "Kalman prior", pred),
             (CORRECTED_COLOR, "Corrected", corr),
         )
-        ty = y1 + 74
+        ty = y1 + 72
+        vx = x2 - 14
         for color, label, xy in rows:
-            cv2.circle(frame, (x1 + 16, ty - 4), 5, color, -1, AA)
-            value = "--" if xy is None else f"({xy[0]:.0f}, {xy[1]:.0f})"
-            cv2.putText(frame, f"{label:<13}{value}", (x1 + 28, ty), FONT, 0.4, TEXT, 1, AA)
-            ty += 18
-        cv2.putText(frame, f"innovation |z-x-| {dist(meas, pred)}", (x1 + 10, ty + 2), FONT, 0.38, TEXT_DIM, 1, AA)
-        cv2.putText(frame, f"correction |z-x+| {dist(meas, corr)}", (x1 + 10, ty + 18), FONT, 0.38, TEXT_DIM, 1, AA)
+            cv2.circle(frame, (x1 + 19, ty - 4), 4, color, -1, AA)
+            _text(frame, label, (x1 + 30, ty), 0.38, TEXT_DIM)
+            value = "--" if xy is None else f"{xy[0]:.0f}, {xy[1]:.0f}"
+            _text(frame, value, (vx - _text_w(value, 0.38), ty), 0.38, TEXT)
+            ty += 17
+        for k, (label, value) in enumerate((("Innovation", dist(meas, pred)), ("Correction", dist(meas, corr)))):
+            y = ty + 2 + 15 * k
+            _text(frame, label, (x1 + 14, y), 0.36, TEXT_FAINT)
+            _text(frame, value, (vx - _text_w(value, 0.36), y), 0.36, TEXT_DIM)
 
     @staticmethod
     def _badge(frame: np.ndarray, x: int, y: int, text: str, color: Color) -> int:
         """Filled pill badge at (x, y) top-left; returns its width."""
-        (tw, th), _ = cv2.getTextSize(text, FONT, 0.42, 1)
-        w, h = tw + 16, 22
-        cv2.rectangle(frame, (x, y), (x + w, y + h), color, -1, cv2.LINE_8)
-        cv2.putText(frame, text, (x + 8, y + (h + th) // 2), FONT, 0.42, (20, 20, 20), 1, AA)
+        (tw, th), _ = cv2.getTextSize(text, FONT, 0.4, 1)
+        w, h = tw + 18, 22
+        _rounded_rect(frame, (x, y, x + w, y + h), h // 2, color, -1)
+        _text(frame, text, (x + 9, y + (h + th) // 2), 0.4, PANEL_BG)
         return w
 
     # ------------------------------------------------------------- status bar
     def draw_status_bar(self, frame: np.ndarray, state: AppStateSnapshot, fps: float = 0.0) -> None:
+        """Glass bar: dim LABEL + bright value segments on the left, keycap hints on the right."""
         fh, fw = frame.shape[:2]
-        y1 = fh - self.status_bar_height
-        cv2.rectangle(frame, (0, y1), (fw - 1, fh - 1), (18, 18, 22), -1)
+        bh = self.status_bar_height
+        y1 = fh - bh
+        _blend_rect(frame, (0, y1, fw, fh), PANEL_BG, 0.86)
+        cv2.line(frame, (0, y1), (fw - 1, y1), PANEL_BORDER, 1)
 
-        size = state.eraser_size if state.active_tool is ToolType.ERASER else state.brush_size
-        segments: List[Tuple[str, Color]] = [
-            (f"FPS {fps:.0f}" if fps > 0 else "FPS --", (180, 255, 180)),
-            (f"Tool {state.active_tool.value}", TEXT),
-            (f"Size {size}px", TEXT),
-            (f"View {state.canvas_mode.value}", (100, 220, 255)),
-            (f"Tracker {state.tracker_mode.value}", MODE_COLORS.get(state.tracker_mode, TEXT)),
-            (f"Shape {'ON' if state.auto_shape_enabled else 'OFF'}", TEXT_DIM),
-            (f"Emoji {'ON' if state.face_emoji_enabled else 'OFF'}", TEXT_DIM),
+        erasing = state.active_tool is ToolType.ERASER
+        size = state.eraser_size if erasing else state.brush_size
+        swatch = ERASER_COLOR if erasing else PALETTE.get(state.active_color_name, (255, 255, 255))
+        if fps <= 0:
+            fps_color = TEXT_FAINT
+        elif fps >= 45:
+            fps_color = STATUS_GOOD
+        elif fps >= 30:
+            fps_color = STATUS_WARN
+        else:
+            fps_color = STATUS_BAD
+
+        def on_off(flag: bool) -> Tuple[str, Color]:
+            return ("On", STATUS_GOOD) if flag else ("Off", TEXT_FAINT)
+
+        segments: List[Tuple[str, str, Color, Optional[Color]]] = [
+            ("FPS", f"{fps:.0f}" if fps > 0 else "--", fps_color, None),
+            ("TOOL", _pretty(state.active_tool.value), TEXT, None),
+            ("SIZE", f"{size}px", TEXT, swatch),
+            ("VIEW", _pretty(state.canvas_mode.value), TEXT, None),
+            ("TRACKER", MODE_NAMES.get(state.tracker_mode, state.tracker_mode.value),
+             MODE_COLORS.get(state.tracker_mode, TEXT), None),
+            ("SHAPE", *on_off(state.auto_shape_enabled), None),
+            ("EMOJI", *on_off(state.face_emoji_enabled), None),
         ]
-        hint = "[H] Help  [D] Debug  [Q] Quit"
-        swatch = 14
+        hints = (("H", "Help"), ("D", "Debug"), ("Q", "Quit"))
 
-        def total_width(scale: float, with_hint: bool) -> int:
-            gap = int(22 * scale / 0.46)
-            tw = sum(cv2.getTextSize(t, FONT, scale, 1)[0][0] for t, _ in segments)
-            tw += gap * len(segments) + swatch + 8 + 14
-            if with_hint:
-                tw += cv2.getTextSize(hint, FONT, scale * 0.92, 1)[0][0] + gap
-            return tw
+        def widths(scale: float) -> Tuple[int, int, int]:
+            ls, gap = scale * 0.78, int(22 * scale / 0.46)
+            seg = sum(_text_w(lbl, ls) + 7 + (16 if sw else 0) + _text_w(val, scale) for lbl, val, _, sw in segments)
+            seg += gap * (len(segments) - 1)
+            hint = sum(_text_w(k, ls) + 12 + 5 + _text_w(word, ls) + 14 for k, word in hints)
+            return seg, hint, gap
 
         scale, with_hint = 0.46, True
-        while total_width(scale, with_hint) > fw and scale > 0.3:
+        while True:
+            seg_w, hint_w, gap = widths(scale)
+            if seg_w + 28 + (hint_w + gap if with_hint else 0) <= fw or scale <= 0.3:
+                break
             if with_hint and scale <= 0.4:
-                with_hint = False
-                scale = 0.46
+                with_hint, scale = False, 0.46
                 continue
             scale = round(scale - 0.02, 2)
-        gap = int(22 * scale / 0.46)
-        baseline = y1 + (self.status_bar_height + cv2.getTextSize("Ag", FONT, scale, 1)[0][1]) // 2
+        ls = scale * 0.78
+        cy = y1 + bh // 2
+        baseline = cy + cv2.getTextSize("Ag", FONT, scale, 1)[0][1] // 2
 
         x = 14
-        for i, (text, color) in enumerate(segments):
-            if i == 2:  # active colour swatch before the size readout
-                swatch_color = ERASER_COLOR if state.active_tool is ToolType.ERASER else \
-                    PALETTE.get(state.active_color_name, (255, 255, 255))
-                cy = y1 + self.status_bar_height // 2
-                cv2.rectangle(frame, (x, cy - swatch // 2), (x + swatch, cy + swatch // 2), swatch_color, -1)
-                x += swatch + 8
-            cv2.putText(frame, text, (x, baseline), FONT, scale, color, 1, AA)
-            x += cv2.getTextSize(text, FONT, scale, 1)[0][0] + gap
+        for label, value, color, sw in segments:
+            _text(frame, label, (x, baseline), ls, TEXT_FAINT)
+            x += _text_w(label, ls) + 7
+            if sw is not None:
+                cv2.circle(frame, (x + 5, cy), 5, sw, -1, AA)
+                x += 16
+            _text(frame, value, (x, baseline), scale, color)
+            x += _text_w(value, scale) + gap
+
         if with_hint:
-            hw_ = cv2.getTextSize(hint, FONT, scale * 0.92, 1)[0][0]
-            cv2.putText(frame, hint, (fw - hw_ - 14, baseline), FONT, scale * 0.92, TEXT_DIM, 1, AA)
+            x = fw - 14 - hint_w + 14
+            cap_h = min(bh - 12, 20)
+            for key, word in hints:
+                cw = _text_w(key, ls) + 12
+                _rounded_rect(frame, (x, cy - cap_h // 2, x + cw, cy + cap_h // 2), 4, TRACK, -1)
+                _text(frame, key, (x + 6, baseline), ls, TEXT)
+                x += cw + 5
+                _text(frame, word, (x, baseline), ls, TEXT_DIM)
+                x += _text_w(word, ls) + 14
 
     # ---------------------------------------------------------------- dialogs
     def draw_help(self, frame: np.ndarray) -> None:
         fh, fw = frame.shape[:2]
-        scale = 0.46
-        line_h = 22
-        text_w = max(cv2.getTextSize(t, FONT, scale, 1)[0][0] for t in HELP_LINES)
-        w, h = text_w + 48, line_h * len(HELP_LINES) + 30
+        scale, line_h, pad = 0.46, 24, 32
+        title_scale = 0.8
+        footer = "Press H to close"
+        body = HELP_LINES[1:]
+        text_w = max([_text_w(t, scale) for t in body] + [_text_w("AirBlackboard", title_scale, 2) + 80])
+        w = text_w + 2 * pad
+        h = pad + 30 + line_h * len(body) + 34 + pad // 2
         fit = min(1.0, (fw - 24) / w, (fh - self.status_bar_height - 24) / h)
         if fit < 1.0:
-            scale, line_h = scale * fit, max(int(line_h * fit), 10)
-            w, h = int(w * fit), line_h * len(HELP_LINES) + 30
+            scale, title_scale = scale * fit, title_scale * fit
+            line_h, pad = max(int(line_h * fit), 10), max(int(pad * fit), 10)
+            w = int(w * fit)
+            h = pad + int(30 * fit) + line_h * len(body) + int(34 * fit) + pad // 2
         x1, y1 = (fw - w) // 2, max((fh - self.status_bar_height - h) // 2, 0)
-        _panel(frame, (x1, y1, x1 + w, y1 + h), alpha=0.9, border=(120, 120, 140))
-        ty = y1 + 26
-        for k, line in enumerate(HELP_LINES):
-            color = ACCENT if (k == 0 or line.endswith(":")) else TEXT
-            cv2.putText(frame, line, (x1 + 24, ty), FONT, scale, color, 1, AA)
+        _panel(frame, (x1, y1, x1 + w, y1 + h), alpha=0.92, radius=18)
+
+        ty = y1 + pad + int(14 * min(fit, 1.0))
+        _text(frame, "AirBlackboard", (x1 + pad, ty), title_scale, TEXT, 2)
+        tag_x = x1 + pad + _text_w("AirBlackboard", title_scale, 2) + 12
+        _text(frame, "Help", (tag_x, ty), title_scale * 0.7, ACCENT_SOFT)
+        ty += int(16 * min(fit, 1.0)) + line_h
+        for line in body:
+            if not line:
+                ty += line_h // 2
+                continue
+            if line.endswith(":"):
+                _text(frame, line[:-1].upper(), (x1 + pad, ty), scale * 0.8, ACCENT_SOFT)
+            else:
+                _text(frame, line.strip(), (x1 + pad + int(8 * min(fit, 1.0)), ty), scale, TEXT)
             ty += line_h
+        _text(frame, footer, (x1 + w - pad - _text_w(footer, scale * 0.8), y1 + h - pad // 2 - 4),
+              scale * 0.8, TEXT_FAINT)
 
     # -------------------------------------------------------- capture feedback
     def draw_countdown(self, frame: np.ndarray, remaining_sec: float) -> None:
         fh, fw = frame.shape[:2]
         label = self.countdown_label(remaining_sec)
-        scale = max(min(fw, fh) / 720.0 * 4.0, 1.5)
-        thick = max(int(scale * 2.5), 2)
+        scale = max(min(fw, fh) / 720.0 * 3.4, 1.4)
+        thick = max(int(scale * 2.2), 2)
         (tw, th), _ = cv2.getTextSize(label, FONT, scale, thick)
         cx, cy = fw // 2, (fh - self.status_bar_height) // 2
-        radius = int(max(tw, th) * 0.95) + 10
-        _blend_circle_dark(frame, (cx, cy), radius)
+        radius = int(max(tw, th) * 1.05) + 16
+        _blend_circle_dark(frame, (cx, cy), radius, alpha=0.7)
+        ring_t = max(radius // 14, 4)
+        cv2.circle(frame, (cx, cy), radius - ring_t, TRACK, ring_t, AA)
         frac = remaining_sec - math.floor(remaining_sec - 1e-9) if remaining_sec > 0 else 0.0
-        cv2.ellipse(frame, (cx, cy), (radius, radius), -90.0, 0.0, 360.0 * min(frac, 1.0), ACCENT, 3, AA)
+        cv2.ellipse(frame, (cx, cy), (radius - ring_t, radius - ring_t), -90.0, 0.0,
+                    360.0 * min(frac, 1.0), ACCENT_SOFT, ring_t, AA)
         cv2.putText(frame, label, (cx - tw // 2, cy + th // 2), FONT, scale, (255, 255, 255), thick, AA)
 
     def draw_toast(self, frame: np.ndarray, message: str) -> None:
+        """Pill-shaped toast above the status bar with a coloured status dot."""
         fh, fw = frame.shape[:2]
-        scale = 0.55
+        scale = 0.5
         (tw, th), _ = cv2.getTextSize(message, FONT, scale, 1)
-        while tw > fw - 60 and scale > 0.32:
+        while tw > fw - 90 and scale > 0.32:
             scale -= 0.03
             (tw, th), _ = cv2.getTextSize(message, FONT, scale, 1)
-        w, h = tw + 36, th + 22
-        y2 = fh - self.status_bar_height - 16
+        h = th + 24
+        w = tw + 56
+        y2 = fh - self.status_bar_height - 18
         x1 = (fw - w) // 2
-        _panel(frame, (x1, y2 - h, x1 + w, y2), alpha=0.85, border=ACCENT)
-        cv2.putText(frame, message, (x1 + 18, y2 - (h - th) // 2), FONT, scale, (255, 255, 255), 1, AA)
+        _panel(frame, (x1, y2 - h, x1 + w, y2), alpha=0.9, radius=h // 2)
+        lower = message.lower()
+        dot = STATUS_GOOD if lower.startswith("saved") else (
+            STATUS_BAD if ("fail" in lower or "unavailable" in lower or "error" in lower) else ACCENT_SOFT)
+        cv2.circle(frame, (x1 + 24, y2 - h // 2), 5, dot, -1, AA)
+        _text(frame, message, (x1 + 38, y2 - (h - th) // 2), scale, TEXT)
 
     @staticmethod
     def draw_flash(frame: np.ndarray, alpha: float) -> None:
