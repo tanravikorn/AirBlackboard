@@ -55,7 +55,7 @@ from src.contracts import (
 )
 
 from .kalman_estimator import KalmanConfig, KalmanEstimate
-from .pipeline import TrackingPipeline, TrackingPipelineConfig
+from .pipeline import GestureMode, TrackingPipeline, TrackingPipelineConfig
 
 _DWELL_SNAP_TARGET_SEC: float = 0.55
 _STATIONARY_WINDOW_FRAMES: int = 10
@@ -833,15 +833,22 @@ def _draw_tuner_overlay(
     font = cv2_mod.FONT_HERSHEY_SIMPLEX
     st_col = status_colors[tracking.tracking_status]
 
-    draw_label = (
-        "1F DRAW"
-        if tracking.pinch_state in (PinchState.PINCH_START, PinchState.PINCHING)
-        else "2F HOVER"
-    )
+    is_pinch_mode = pipe_cfg.gesture_mode == GestureMode.PINCH_3D
+    if is_pinch_mode:
+        state_label = (
+            f"PINCH: {tracking.pinch_state.value}{' (ERASER)' if tracking.is_eraser_gesture else ''}"
+        )
+    else:
+        draw_label = (
+            "1F DRAW"
+            if tracking.pinch_state in (PinchState.PINCH_START, PinchState.PINCHING)
+            else "2F HOVER"
+        )
+        state_label = f"1F/2F: {draw_label} ({tracking.pinch_state.value})"
     cv2_mod.putText(
         frame_bgr,
         f"Mode: {tracking.tracker_mode.value} | Status: {tracking.tracking_status.value} "
-        f"| 1F/2F: {draw_label} ({tracking.pinch_state.value}) "
+        f"| {state_label} "
         f"| {stats.live_fps:.1f} FPS (det {stats.mean_detect_ms:.1f}ms / flt {stats.mean_filter_ms:.2f}ms)",
         (22, 36),
         font,
@@ -862,12 +869,29 @@ def _draw_tuner_overlay(
         1,
         cv2_mod.LINE_AA,
     )
-    line3_text = (
-        f"1F/2F 3D: IdxStr={idx_straightness:.2f} (In>={pipe_cfg.index_enter_straightness:.2f}) "
-        f"MidStr={mid_straightness:.2f} [Draw<={pipe_cfg.middle_curl_enter:.2f} Hover>={pipe_cfg.middle_extend_exit:.2f}] "
-        f"| Dwell: {tracking.dwell_duration_sec:.2f}s "
-        f"| Gated: {stats.gated_frames} (2D={stats.gated_2d_frames},3D={stats.gated_3d_frames})"
-    )
+    if is_pinch_mode:
+        gap_extra = ""
+        if tracking.pose is not None:
+            w3 = tracking.pose.world_landmarks_3d
+            palm_s = max(0.04, float(tracking.pose.ref_scale))
+            idx_pct = (float(np.linalg.norm(w3[THUMB_TIP] - w3[INDEX_TIP])) / palm_s) * 100.0
+            mid_pct = (float(np.linalg.norm(w3[THUMB_TIP] - w3[MIDDLE_TIP])) / palm_s) * 100.0
+            gap_extra = f" [Idx={idx_pct:.0f}% Mid={mid_pct:.0f}%]"
+        line3_text = (
+            f"3D Pinch: {tracking.pinch_ratio * 100.0:.0f}% ({tracking.pinch_dist_3d_m * 100.0:.2f}cm){gap_extra} "
+            f"[In<={pipe_cfg.pinch_enter_ratio * 100.0:.0f}% Out>={pipe_cfg.pinch_exit_ratio * 100.0:.0f}%] "
+            f"| Dwell: {tracking.dwell_duration_sec:.2f}s "
+            f"| Gated: {stats.gated_frames} (2D={stats.gated_2d_frames},3D={stats.gated_3d_frames})"
+        )
+        keys2_text = "Keys 2: [G]Gesture  1/2 In(-/+1%)  3/4 Out(-/+1%)  ,/. Gate  [K]Coast  [P]Report  [R]Reset  [Q]Quit"
+    else:
+        line3_text = (
+            f"1F/2F 3D: IdxStr={idx_straightness:.2f} (In>={pipe_cfg.index_enter_straightness:.2f}) "
+            f"MidStr={mid_straightness:.2f} [Draw<={pipe_cfg.middle_curl_enter:.2f} Hover>={pipe_cfg.middle_extend_exit:.2f}] "
+            f"| Dwell: {tracking.dwell_duration_sec:.2f}s "
+            f"| Gated: {stats.gated_frames} (2D={stats.gated_2d_frames},3D={stats.gated_3d_frames})"
+        )
+        keys2_text = "Keys 2: [G]Gesture  1/2 MidIn(-/+0.02)  3/4 MidOut(-/+0.02)  ,/. Gate  [K]Coast  [P]Report  [R]Reset  [Q]Quit"
     cv2_mod.putText(
         frame_bgr,
         line3_text,
@@ -882,7 +906,7 @@ def _draw_tuner_overlay(
         frame_bgr,
         f"Stationary (n={int(noise['samples'])}) -> 2D: {noise['raw_std_2d_px']:.2f}->{noise['filt_std_2d_px']:.2f}px "
         f"(R2d={noise['raw_r_2d_px2']:.1f}) | 3D: {noise['raw_std_3d_mm']:.2f}->{noise['filt_std_3d_mm']:.2f}mm "
-        f"| MidChord: {noise['pinch_gap_jitter_mm']:.2f}mm",
+        f"| 3DGap: {noise['pinch_gap_jitter_mm']:.2f}mm",
         (22, 120),
         font,
         0.45,
@@ -902,10 +926,10 @@ def _draw_tuner_overlay(
     )
     cv2_mod.putText(
         frame_bgr,
-        "Keys 2: 1/2 MidIn(-/+0.02)  3/4 MidOut(-/+0.02)  ,/. Gate  [K]Coast  [P]Report  [R]Reset  [Q]Quit",
+        keys2_text,
         (22, 172),
         font,
-        0.42,
+        0.41,
         (185, 190, 200),
         1,
         cv2_mod.LINE_AA,
@@ -968,9 +992,9 @@ def run_webcam_tuner(
     window_name = "AirBlackboard [T06] Dev 1 Kalman Webcam Tuner (1F/2F)"
     consecutive_read_failures = 0
 
-    print("Started Dev 1 Live Webcam Tuner (1-Finger Draw / 2-Finger Hover).")
-    print("Suggested test routine (30s): hold 1 finger still >= 1s (Hold-to-Snap), draw fast circles & 90-deg corners, raise 2 fingers to hover, briefly hide hand.")
-    print("Press 1/2/3/4 to tune 1F/2F thresholds, [M] mode, [P] report, [Q]/[ESC] quit.")
+    print("Started Dev 1 Live Webcam Tuner (1F/2F <-> 3D Pinch A/B Comparison).")
+    print("Suggested test routine (30s): hold still >= 1s (Hold-to-Snap), draw fast circles & 90-deg corners, briefly hide hand.")
+    print("Press [G] to toggle 1F/2F <-> 3D_PINCH, 1/2/3/4 to tune active gesture, [M] tracker mode, [P] report, [Q]/[ESC] quit.")
 
     try:
         while True:
@@ -1017,9 +1041,10 @@ def run_webcam_tuner(
                 wall_time=now,
             )
 
-            # Record simulated ink trails during 1-finger draw
+            # Record simulated ink trails during active draw gesture (skip eraser)
             if (
                 tracking.pinch_state in (PinchState.PINCH_START, PinchState.PINCHING)
+                and not tracking.is_eraser_gesture
                 and tracking.cursor_xy is not None
             ):
                 if tracking.pinch_state == PinchState.PINCH_START:
@@ -1063,6 +1088,17 @@ def run_webcam_tuner(
                 filt_trail.clear()
                 pipeline.reset()
                 print("[Reset] Cleared stats, trails, and filter state.")
+            elif key in (ord("g"), ord("G")):
+                next_g = (
+                    GestureMode.PINCH_3D
+                    if pipeline.gesture_mode == GestureMode.ONE_FINGER
+                    else GestureMode.ONE_FINGER
+                )
+                pipe_cfg = replace(pipe_cfg, gesture_mode=next_g)
+                pipeline.set_gesture_mode(next_g)
+                raw_trail.clear()
+                filt_trail.clear()
+                print(f"[Gesture] Switched live to {next_g.value}")
             elif key in (ord("m"), ord("M")):
                 print(stats.format_report(pipeline.mode, kalman_cfg))
                 mode_idx = (mode_idx + 1) % len(mode_cycle)
@@ -1072,28 +1108,51 @@ def run_webcam_tuner(
                 filt_trail.clear()
                 print(f"[Mode] Switched to {pipeline.mode.value} (stats reset for clean comparison).")
             elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
-                mid_in = pipe_cfg.middle_curl_enter
-                mid_out = pipe_cfg.middle_extend_exit
-                if key == ord("1"):
-                    mid_in = max(0.40, round(mid_in - 0.02, 2))
-                elif key == ord("2"):
-                    mid_in = min(round(mid_out - 0.04, 2), round(mid_in + 0.02, 2))
-                elif key == ord("3"):
-                    mid_out = max(round(mid_in + 0.04, 2), round(mid_out - 0.02, 2))
-                elif key == ord("4"):
-                    mid_out = min(0.96, round(mid_out + 0.02, 2))
-                pipe_cfg = replace(
-                    pipe_cfg,
-                    middle_curl_enter=mid_in,
-                    middle_extend_exit=mid_out,
-                )
+                if pipe_cfg.gesture_mode == GestureMode.PINCH_3D:
+                    ent_r = pipe_cfg.pinch_enter_ratio
+                    ext_r = pipe_cfg.pinch_exit_ratio
+                    if key == ord("1"):
+                        ent_r = max(0.14, round(ent_r - 0.01, 3))
+                    elif key == ord("2"):
+                        ent_r = min(round(ext_r - 0.05, 3), round(ent_r + 0.01, 3))
+                    elif key == ord("3"):
+                        ext_r = max(round(ent_r + 0.05, 3), round(ext_r - 0.01, 3))
+                    elif key == ord("4"):
+                        ext_r = min(0.60, round(ext_r + 0.01, 3))
+                    pipe_cfg = replace(
+                        pipe_cfg,
+                        pinch_enter_ratio=ent_r,
+                        pinch_exit_ratio=ext_r,
+                        pinch_enter_distance_m=max(0.030, round(ent_r * 0.13, 4)),
+                        pinch_exit_distance_m=max(0.044, round(ext_r * 0.13, 4)),
+                    )
+                    print(
+                        f"[3D Pinch Tuned] enter={ent_r * 100.0:.0f}% (cap {pipe_cfg.pinch_enter_distance_m * 100.0:.1f} cm), "
+                        f"exit={ext_r * 100.0:.0f}% (cap {pipe_cfg.pinch_exit_distance_m * 100.0:.1f} cm)"
+                    )
+                else:
+                    mid_in = pipe_cfg.middle_curl_enter
+                    mid_out = pipe_cfg.middle_extend_exit
+                    if key == ord("1"):
+                        mid_in = max(0.40, round(mid_in - 0.02, 2))
+                    elif key == ord("2"):
+                        mid_in = min(round(mid_out - 0.04, 2), round(mid_in + 0.02, 2))
+                    elif key == ord("3"):
+                        mid_out = max(round(mid_in + 0.04, 2), round(mid_out - 0.02, 2))
+                    elif key == ord("4"):
+                        mid_out = min(0.96, round(mid_out + 0.02, 2))
+                    pipe_cfg = replace(
+                        pipe_cfg,
+                        middle_curl_enter=mid_in,
+                        middle_extend_exit=mid_out,
+                    )
+                    print(
+                        f"[1F/2F Tuned] middle_curl_enter={mid_in:.2f}, "
+                        f"middle_extend_exit={mid_out:.2f}"
+                    )
                 pipeline = _build_pipeline(pipe_cfg, pipeline.mode)
                 raw_trail.append(None)
                 filt_trail.append(None)
-                print(
-                    f"[1F/2F Tuned] middle_curl_enter={mid_in:.2f}, "
-                    f"middle_extend_exit={mid_out:.2f}"
-                )
             elif key in (
                 ord("["), ord("]"), ord("-"), ord("="),
                 ord("{"), ord("}"), ord("_"), ord("+"),

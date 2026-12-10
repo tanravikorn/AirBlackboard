@@ -19,8 +19,8 @@ Usage:
     python run.py --demo --save-frames 10 # headless: write test_frame_XX.png and exit
 
 Keys: 1-7 colour, E eraser, L lasso, A auto-shape, F face emoji, M tracker mode,
-D debug overlay, S save PNG, Z/Y undo/redo, +/- size, C clear, T canvas mode,
-K skeleton, H help, R reconnect camera, Q/Esc quit.
+G gesture mode (1F/2F <-> 3D Pinch), D debug overlay, S save PNG, Z/Y undo/redo,
++/- size, C clear, T canvas mode, K skeleton, H help, R reconnect camera, Q/Esc quit.
 """
 
 from __future__ import annotations
@@ -53,12 +53,19 @@ from src.contracts import (
 )
 from src.scene import SceneManager
 from src.shapes import SnapController, draw_shape_debug_card, format_shape_debug_line
-from src.tracking import TrackingPipeline, TrackingPipelineConfig, generate_simulated_hand_pose
+from src.tracking import (
+    GestureMode,
+    TrackingPipeline,
+    TrackingPipelineConfig,
+    generate_simulated_hand_pose,
+)
 from src.ui import AirToolbar, HUDOverlay
 
 WINDOW_NAME = "AirBlackboard v2"
 CANVAS_MODES = (CanvasMode.OVERLAY, CanvasMode.SPLIT, CanvasMode.FULL_CANVAS)
 TRACKER_MODES = (TrackerMode.KALMAN, TrackerMode.ONE_EURO, TrackerMode.RAW)
+GESTURE_MODES = (GestureMode.ONE_FINGER, GestureMode.PINCH_3D)
+_GESTURE_CLI_MAP = {"1f2f": GestureMode.ONE_FINGER, "pinch": GestureMode.PINCH_3D}
 BRUSH_RANGE = (1, 40)
 BRUSH_STEP = 2
 ERASER_RANGE = (8, 120)
@@ -78,6 +85,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--no-flip", action="store_true", help="Do not mirror the camera feed")
     parser.add_argument("--tracker", choices=[m.value.lower() for m in TRACKER_MODES], default="kalman",
                         help="Initial tracker mode (default: kalman)")
+    parser.add_argument("--gesture", choices=list(_GESTURE_CLI_MAP.keys()), default="1f2f",
+                        help="Initial gesture mode: 1f2f (1-Finger Draw / 2-Finger Hover) or pinch (3D Pinch)")
     parser.add_argument("--min-cutoff", type=float, default=1.0, help="1-Euro min cutoff Hz (ONE_EURO mode)")
     parser.add_argument("--beta", type=float, default=0.015, help="1-Euro beta (ONE_EURO mode)")
     parser.add_argument("--face", action="store_true", help="Start with Face Emoji enabled")
@@ -240,6 +249,7 @@ class AirBlackboardApp:
         self.show_debug = bool(show_debug)
         self._last_printed_shape_debug_seq = 0
         self.tracker_mode = getattr(pipeline, "mode", TrackerMode.KALMAN)
+        self.gesture_mode = getattr(pipeline, "gesture_mode", GestureMode.ONE_FINGER)
 
         self._pen_down = False
         self._down_tool: Optional[ToolType] = None
@@ -333,6 +343,24 @@ class AirBlackboardApp:
             self.pipeline.set_mode(mode)
         self.tracker_mode = mode
 
+    def set_gesture_mode(self, mode: GestureMode, now: float = 0.0) -> None:
+        self._finish_gesture()
+        if hasattr(self.pipeline, "set_gesture_mode"):
+            self.pipeline.set_gesture_mode(mode)
+        self.gesture_mode = mode
+        label = (
+            "Gesture: 3D Pinch (Thumb+Index Draw / Thumb+Middle Eraser)"
+            if mode is GestureMode.PINCH_3D
+            else "Gesture: 1F/2F (1-Finger Draw / 2-Finger Hover)"
+        )
+        self.capture.toast.show(label, now)
+        print(f"[GESTURE] {label}")
+
+    def cycle_gesture_mode(self, now: float = 0.0) -> GestureMode:
+        next_mode = GESTURE_MODES[(GESTURE_MODES.index(self.gesture_mode) + 1) % len(GESTURE_MODES)]
+        self.set_gesture_mode(next_mode, now)
+        return next_mode
+
     def set_face_enabled(self, enabled: bool, now: float = 0.0) -> None:
         if enabled and self._face_engine is None and self._face_factory is not None:
             self._face_engine = self._face_factory()  # lazy: model only loads when first used
@@ -384,6 +412,9 @@ class AirBlackboardApp:
             return True
         if lower == ord("h"):
             self.hud.toggle_help()
+            return True
+        if lower == ord("g"):
+            self.cycle_gesture_mode(now)
             return True
         action = self.KEY_ACTIONS.get(lower)
         if action is None:
@@ -545,6 +576,7 @@ def draw_camera_offline(frame: np.ndarray, message: str) -> None:
 def build_pipeline(args: argparse.Namespace):
     config = TrackingPipelineConfig(
         tracker_mode=TrackerMode(args.tracker.upper()),
+        gesture_mode=_GESTURE_CLI_MAP.get(getattr(args, "gesture", "1f2f"), GestureMode.ONE_FINGER),
         one_euro_2d_min_cutoff=args.min_cutoff,
         one_euro_2d_beta=args.beta,
         model_path=args.model,

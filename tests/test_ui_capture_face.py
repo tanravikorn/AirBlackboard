@@ -1071,11 +1071,23 @@ def test_font_bitmaps_differ_per_emoji() -> None:
 def test_fixed_strike_bitmap_fonts_render_at_strike_then_resize(monkeypatch) -> None:
     """Apple Color Emoji / Noto only load at fixed strikes: render there, then resize."""
     real_truetype = emoji_module.ImageFont.truetype
+    valid_strike = None
+    for candidate in (109, 96, *emoji_module.BITMAP_STRIKE_SIZES):
+        if candidate in (emoji_module.SCALABLE_PROBE_PX, 40):
+            continue
+        try:
+            real_truetype(SYSTEM_FONT, candidate)
+            valid_strike = candidate
+            break
+        except OSError:
+            continue
+    assert valid_strike is not None
+
     requested = []
 
     def strike_only(path, size, *args, **kwargs):
         requested.append(size)
-        if size != 109:  # NotoColorEmoji's only strike
+        if size != valid_strike:
             raise OSError("invalid pixel size")
         return real_truetype(path, size, *args, **kwargs)
 
@@ -1084,7 +1096,7 @@ def test_fixed_strike_bitmap_fonts_render_at_strike_then_resize(monkeypatch) -> 
     assert r.uses_font
     bmp = r.get_bitmap(EMOJIS[0], 40)
     assert bmp.shape == (40, 40, 4)
-    assert 109 in requested
+    assert valid_strike in requested
     assert _is_colourful(bmp)
 
 
