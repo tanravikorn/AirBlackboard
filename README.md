@@ -1,4 +1,4 @@
-# AirBlackboard 🎨
+# AirBlackboard
 
 > **Computer Vision Project (2110433) — Chulalongkorn University**  
 > Touchless 3D Hand-Tracking & Air-Drawing Studio powered by MediaPipe & OpenCV.
@@ -7,7 +7,7 @@
 
 ---
 
-## ✨ Key Features
+## Key Features
 
 - **3D Hand Tracking & Air Drawing:** Rotation- and distance-invariant pinch drawing with real-time motion smoothing (`Kalman` / `1€ Filter`), 7 colors, adjustable brush size, and multi-mode display (`OVERLAY`, `SPLIT`, `FULL_CANVAS`).
 - **Vector Canvas & Partial Eraser:** Draw, erase specific stroke segments, and Undo/Redo cleanly.
@@ -92,7 +92,7 @@ uv run python run.py
 > Contributors working on the codebase can see [`src/README.md`](src/README.md) for development guidelines.
 
 ---
-## 🎮 Quick Controls
+##  Quick Controls
 
 - **Thumb + Index Pinch:** Draw / interact
 - **Thumb + Middle Pinch:** Instant Eraser
