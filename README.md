@@ -85,12 +85,6 @@ uv run python scripts/setup_models.py --with-face
 ```bash
 # Live webcam mode
 uv run python run.py
-
-# Simulated 3D demo (no webcam required)
-uv run python run.py --demo
-
-# Run automated tests
-uv run pytest tests/ -v
 ```
 
 *(If you installed via `venv` or `conda` instead of `uv`, omit `uv run` after activating your environment.)*
