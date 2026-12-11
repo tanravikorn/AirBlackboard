@@ -18,7 +18,7 @@
 
 ---
 
-## 💻 Local Setup
+## Setup
 
 ### Prerequisites
 - [`uv`](https://docs.astral.sh/uv/) *(recommended — automatically provisions Python **3.11** and manages `.venv/` from `uv.lock`)*
@@ -92,44 +92,6 @@ uv run python run.py
 > Contributors working on the codebase can see [`src/README.md`](src/README.md) for development guidelines.
 
 ---
-
-## 🚀 Production Setup
-
-AirBlackboard runs as a **native Python desktop app** (rather than Docker) to preserve direct USB webcam access and 60 FPS display performance.
-
-### 1. Provision a Locked Runtime
-```bash
-# Deterministic install from uv.lock without dev-only dependencies
-uv sync --locked --no-dev
-```
-
-*(Fallback without `uv`: `python -m venv .venv`, activate it, and run `pip install --no-cache-dir -r requirements.txt`.)*
-
-### 2. Pre-Provision Models (Offline-Ready)
-Download and verify all required model files ahead of deployment:
-```bash
-uv run --no-dev python scripts/setup_models.py --with-face
-uv run --no-dev python scripts/setup_models.py --check --with-face
-```
-
-### 3. Platform Requirements
-- **Windows:** Enable camera permission in *Settings → Privacy & Security → Camera*.
-- **macOS:** Grant Camera access to your Terminal / launcher in *System Settings → Privacy & Security → Camera*.
-- **Linux:** Ensure the user is in the `video` group (`sudo usermod -aG video $USER`) with an active display (`DISPLAY`), and optionally install `fonts-noto-color-emoji`.
-
-### 4. Launch & Pre-Flight Check
-```bash
-# Pre-flight verification
-uv run --no-dev python scripts/setup_models.py --check
-uv run pytest tests/ -v
-uv run --no-dev python run.py --demo --save-frames 5
-
-# Production launch (locked resolution & camera index)
-uv run --no-dev python run.py --camera 0 --width 1280 --height 720 --fps 60
-```
-
----
-
 ## 🎮 Quick Controls
 
 - **Thumb + Index Pinch:** Draw / interact
